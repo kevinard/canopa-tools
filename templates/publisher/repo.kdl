@@ -1,0 +1,7 @@
+schema-version 1 kind="recipe-tree"
+tree publisher="example" {
+    // tools/publish.sh syncs the publishers that recipes build against and
+    // passes their locations with --upstream; this path is for local builds.
+    upstream "canopa" cache="../upstreams/canopa"
+    forbid-prefix "var"
+}

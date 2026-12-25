@@ -1,0 +1,66 @@
+# Check every change on GitHub's runners, without keys, and publish main from
+# your own runner, which holds them. Never let the publishing runner accept
+# pull requests: a recipe runs code, and the runner can sign packages.
+name: packages
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The CPS and canopa-tools commits to use; update them together.
+  CPS_COMMIT: '0000000000000000000000000000000000000000'
+  CANOPA_TOOLS_COMMIT: '0000000000000000000000000000000000000000'
+
+jobs:
+  check:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install the build dependencies of CPS
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev libseccomp-dev pkg-config
+      - name: Cache the tools
+        id: tools
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/tools
+          key: tools-${{ env.CPS_COMMIT }}-${{ env.CANOPA_TOOLS_COMMIT }}
+      - name: Build the tools
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          cargo +1.99.1 install --locked --root ~/tools --git https://github.com/kevinard/cps --rev "$CPS_COMMIT" cps
+          cargo +1.99.1 install --locked --root ~/tools --git https://github.com/kevinard/canopa-tools --rev "$CANOPA_TOOLS_COMMIT" canopa-tools
+      - name: Check pins, build order, and policy
+        run: PATH="$HOME/tools/bin:$PATH" canopa-tools check
+
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !failure() && !cancelled()
+    needs: check
+    # A machine of yours with cps, canopa-tools, bubblewrap, and OpenSSL 3.5.
+    runs-on: [self-hosted, linux, cps-publisher]
+    timeout-minutes: 720
+    concurrency: publish
+    env:
+      CPS_PUBLISHER_HOME: ${{ vars.CPS_PUBLISHER_HOME }}
+      CPS_UPLOAD: ${{ vars.CPS_UPLOAD }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Publish changed recipes
+        if: github.event_name != 'schedule'
+        run: ./publish.sh publish
+      - name: Renew the mirror's timestamp
+        if: github.event_name == 'schedule'
+        run: ./publish.sh refresh

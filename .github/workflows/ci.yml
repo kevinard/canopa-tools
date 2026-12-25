@@ -1,0 +1,74 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '7 4 * * *'
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-audit:
+    name: Rust dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Scan the locked dependencies with RustSec
+        run: |
+          lock="$GITHUB_WORKSPACE/Cargo.lock"
+          cd "$(mktemp -d "$RUNNER_TEMP/audit.XXXXXXXX")"
+          archive=cargo-audit-x86_64-unknown-linux-gnu-v0.22.2
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+            --output "$archive.tgz" "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.22.2/$archive.tgz"
+          printf '%s  %s\n' ab28a1bdb54db4d5d8ad5981cf1f959410370b3d28250dbd35f6a44248620e39 "$archive.tgz" | sha256sum --check
+          tar -xzf "$archive.tgz" --strip-components=1 "$archive/cargo-audit"
+          ./cargo-audit audit --file "$lock" --db "$PWD/advisory-db" --deny unsound --deny yanked
+
+  test:
+    if: github.event_name != 'schedule'
+    needs: dependency-audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Read the pinned CPS commit
+        id: cps
+        run: sed -n 's/^CPS_COMMIT=/commit=/p' cps.pin >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: kevinard/cps
+          ref: ${{ steps.cps.outputs.commit }}
+          path: cps
+          persist-credentials: false
+      - name: Build CPS's pinned test environment
+        run: docker build --target transactions -t cps-ci cps/ci
+      - name: Allow unprivileged Bubblewrap sandboxes
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Fetch dependencies
+        run: |
+          cps/ci/run.sh -- cargo fetch --locked --manifest-path cps/Cargo.toml
+          cps/ci/run.sh -- cargo fetch --locked
+      - name: Lint, build, and test
+        run: |
+          cps/ci/run.sh --network none --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+              --security-opt systempaths=unconfined -- bash -euc '
+            cargo build --frozen --manifest-path cps/Cargo.toml --bin cps
+            export CPS_BIN="$PWD/cps/target/debug/cps"
+            cargo fmt --check
+            cargo clippy --frozen --all-targets -- -D warnings
+            cargo test --frozen
+            cargo build --frozen
+            for test in tree livepatch-build release-ci release-notes deploy-mirror publisher-template; do
+              bash "tests/$test.sh"
+            done
+          '
