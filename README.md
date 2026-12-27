@@ -21,7 +21,8 @@ canopa-tools check-updates          # look for new upstream releases
 
 You need `cps` on your `PATH`, or its path in `CPS_BIN`, and `git`, `curl`, and
 OpenSSL 3.5 or newer. Checking for upstream releases also needs
-[nvchecker](https://nvchecker.readthedocs.io/).
+[nvchecker](https://nvchecker.readthedocs.io/), and building for another machine
+needs `rsync`.
 
 ```sh
 cargo install --locked --git https://github.com/kevinard/canopa-tools

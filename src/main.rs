@@ -10,6 +10,7 @@ mod kdl;
 mod lint;
 mod policy;
 mod receive;
+mod remote;
 mod tracks;
 mod tree;
 mod updates;
@@ -23,6 +24,7 @@ use build::{TreeBuildOptions, build_image, build_tree, try_build, update_pins};
 use bump::bump_recipe;
 use lint::{check_tree, lint_tree};
 use receive::receive;
+use remote::RemoteOptions;
 use tracks::{mint_track, resign_track};
 use tree::{TreeContext, TreeOverrides};
 use updates::{CheckUpdatesOptions, UpdateFormat, check_updates, render_report};
@@ -138,6 +140,17 @@ enum Command {
         /// Build every changed recipe twice and require identical outputs
         #[arg(long)]
         check_reproducible: bool,
+        /// Publish on another machine: rsync location of the inbox that its `receive` reads
+        #[arg(
+            long,
+            value_name = "LOCATION",
+            requires = "published",
+            conflicts_with = "key"
+        )]
+        inbox: Option<String>,
+        /// Rsync location of that machine's directory with repo/ and results/
+        #[arg(long, value_name = "LOCATION", requires = "inbox")]
+        published: Option<String>,
         /// Optional subset of recipes (CATEGORY/NAME) and their transitive predecessors
         #[arg(value_name = "RECIPE")]
         recipes: Vec<String>,
@@ -149,9 +162,6 @@ enum Command {
         /// Catalog signing key: PATH or command:DESCRIPTOR [default: $CPS_TREE_KEY or .cache/keys/<publisher>.der]
         #[arg(long, value_name = "KEY")]
         key: Option<PathBuf>,
-        /// Branch of origin whose recipes are approved [default: main, or the track's release branch]
-        #[arg(long)]
-        branch: Option<String>,
         /// Directory the builder uploads to
         inbox: PathBuf,
     },
@@ -289,6 +299,8 @@ fn run(command: Command) -> Result<ExitCode> {
             build_jobs,
             keep_going,
             check_reproducible,
+            inbox,
+            published,
             recipes,
         } => {
             let ctx = tree.load(key)?;
@@ -300,6 +312,9 @@ fn run(command: Command) -> Result<ExitCode> {
                     jobs,
                     build_jobs,
                     targets: recipes,
+                    remote: inbox
+                        .zip(published)
+                        .map(|(inbox, published)| RemoteOptions { inbox, published }),
                 },
             )?;
             let track_suffix = ctx
@@ -323,14 +338,9 @@ fn run(command: Command) -> Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
-        Command::Receive {
-            tree,
-            key,
-            branch,
-            inbox,
-        } => {
+        Command::Receive { tree, key, inbox } => {
             let ctx = tree.load(key)?;
-            receive(&ctx, &inbox, branch.as_deref())?;
+            receive(&ctx, &inbox)?;
         }
         Command::MintTrack { tree, key, name } => {
             let ctx = tree.load(key)?;

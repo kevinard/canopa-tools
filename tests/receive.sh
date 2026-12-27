@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build packages on one "machine" and publish them on another, which holds the
-# catalog key and accepts only what Git's main branch describes.
+# catalog key and accepts only what Git's main branch describes: first with
+# uploads made by hand, then with `canopa-tools build --inbox`.
 #
 # usage: CPS_BIN=PATH tests/receive.sh
 set -euo pipefail
@@ -11,7 +12,7 @@ project=$(cd -- "$(dirname -- "$0")/.." && pwd)
 tools=$project/target/debug/canopa-tools
 export CPS_BIN=${CPS_BIN:?Set CPS_BIN to the cps executable}
 work=$(mktemp -d "${TMPDIR:-/tmp}/canopa-tools.XXXXXX")
-trap 'chmod -R u+rwX -- "$work" 2>/dev/null || true; rm -rf -- "$work" 2>/dev/null || true' EXIT
+trap 'touch -- "$work/stop"; wait; chmod -R u+rwX -- "$work" 2>/dev/null || true; rm -rf -- "$work" 2>/dev/null || true' EXIT
 cd -- "$work"
 
 fail() { printf 'receive.sh: %s\n' "$*" >&2; exit 1; }
@@ -243,4 +244,82 @@ rc=0; receive > /dev/null 2>&1 || rc=$?
 mv gone.git origin.git
 receive > out
 grep -q '^published apps/hello (offline)' out
+
+if ! command -v rsync > /dev/null; then
+    echo '== skipping remote builds: no rsync here'
+    echo 'receive.sh: passed'
+    exit
+fi
+
+# serve KEY: receive in the background with this catalog key, until unserve.
+serve() {
+    while [[ ! -e stop ]]; do
+        (cd server && "$tools" receive --key "$1" "$work/inbox") >> serve.log 2>&1 || true
+        sleep 0.1
+    done &
+}
+unserve() { touch stop; wait; rm stop; }
+# remote [ARG...]: build with a cache of its own, as on a new builder.
+remote() {
+    (cd builder && "$tools" build --cache "$work/official" --inbox "$work/inbox" \
+        --published "$work/server/.cache/rolling" "$@") > out 2> err
+}
+refused() {
+    local rc=0
+    remote || rc=$?
+    [[ $rc == 1 ]] || fail "the build exited with $rc instead of being refused"
+    grep -q "$1" err || fail "expected '$1', got: $(cat err)"
+}
+merge() { git -C builder commit -qam "$1" && git -C builder push -q origin main; }
+
+echo '== a remote build is refused before it builds anything'
+git -C builder rm -qr recipes/apps/optional
+merge 'Remove apps/optional'
+refused 'does not accept this builder'
+cp builder/.cache/keys/builder*.der official/keys/
+echo >> builder/recipes/apps/hello/text
+refused 'commit or discard the changes in recipes'
+git -C builder checkout -q recipes
+(cd builder && "$tools" bump lib/greeting apps/hello > /dev/null)
+git -C builder commit -qam 'Bump both'
+refused 'merge it first'
+git -C builder push -q origin main
+rc=0
+(cd builder && "$tools" build --inbox "$work/inbox" --published "$work/server/.cache/rolling") 2> err || rc=$?
+[[ $rc == 1 ]] && grep -q 'give a remote build another --cache' err
+
+echo '== it uploads both packages, the second built against the first'
+serve "$work/demo/keys/catalog.der"
+remote || fail "the remote build failed: $(cat err)"
+grep -q '^published: *lib/greeting apps/hello$' out
+[[ $(cat official/rolling/repo/current) == "$(cat "$repo/current")" ]]
+"$CPS_BIN" repo attestation --repo "$repo" --trust-root "$repo/trust/1.json" \
+    cps://demo/apps/hello@1.0.0-3 | jq -r .payload | base64 -d > statement
+[[ $(jq -r '.predicate.toolchain.package_manifests."lib/greeting".version' statement) == 1.0.0-2 ]]
+[[ ! -e official/keys/demo.der ]] || fail 'the builder has a catalog key'
+[[ -z $(ls inbox) && -z $(ls official/rolling/bundles) ]]
+remote
+grep -q '^up-to-date: *lib/greeting apps/hello$' out
+rm -rf official/rolling
+remote
+grep -q '^up-to-date: *lib/greeting apps/hello$' out
+unserve
+
+echo '== a changed recipe needs a new version'
+sed -i 's/^    install -d/    true; install -d/' builder/recipes/apps/hello/build.kdl
+merge 'Change apps/hello without a bump'
+refused 'apps/hello 1.0.0-3 is published with another recipe'
+
+echo '== a build that could not be published is submitted again, not repeated'
+(cd builder && "$tools" bump apps/hello > /dev/null)
+merge 'Bump apps/hello'
+serve "$work/fake/keys/catalog.der"
+refused 'the publishing machine rejected apps/hello'
+unserve
+serve "$work/demo/keys/catalog.der"
+remote || fail "the remote build failed: $(cat err)"
+unserve
+grep -q 'submitting the earlier build of apps/hello' err
+grep -q '^published: *apps/hello$' out
+if grep -q 'building apps/hello (log' err; then fail 'apps/hello was built twice'; fi
 echo 'receive.sh: passed'

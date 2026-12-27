@@ -58,6 +58,8 @@ repository in `.cache/rolling/repo`. The first run creates its keys in
 after a failure, and `--check-reproducible` builds each recipe twice and
 requires equal results.
 
+To sign on another machine instead, see [Build on another machine](remote-builds.md).
+
 `image` installs the published packages into a scratch image and verifies it.
 
 > **Warning:** Back up `.cache/keys` and the repository. Clients trust the key,

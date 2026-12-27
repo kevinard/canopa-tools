@@ -22,6 +22,8 @@ use crate::{
     config::read_worker_config,
     cps::{self, Publication},
     kdl::document,
+    receive::match_recipe,
+    remote::{Remote, RemoteOptions},
     tree::{
         TreeContext, UNPINNED_DIGEST, acquire_lock, acquire_shared_lock, copy_dir_all,
         discover_recipe_files, ensure_keypair, ensure_repository, git_ref_exists, git_stdout,
@@ -38,6 +40,8 @@ pub(crate) struct TreeBuildOptions {
     pub(crate) jobs: Option<usize>,
     pub(crate) build_jobs: Option<u32>,
     pub(crate) targets: Vec<String>,
+    /// Publish on another machine instead of here.
+    pub(crate) remote: Option<RemoteOptions>,
 }
 
 /// Summary printed at the end of `canopa-tools build`.
@@ -210,46 +214,22 @@ pub(crate) fn build_tree(ctx: &TreeContext, opts: &TreeBuildOptions) -> Result<T
         );
     }
 
-    let repo = ctx.repo_dir();
-    if let Some(track) = &ctx.track {
-        ensure!(
-            repo.join("current").is_file(),
-            "track {track} has no repository at {}; mint it first with canopa-tools mint-track",
-            repo.display()
-        );
-    }
-
     let (builder_key, builder_pub) = ensure_keypair(&ctx.keys_dir(), "builder")?;
-    let pub_key = if let Some(external) = &ctx.signing_key_override {
+    let publisher = if let Some(options) = &opts.remote {
         ensure!(
-            external.is_file(),
-            "no signing key at {}",
-            external.display()
+            read_worker_config(&resolve_worker_config(ctx, &ctx.work_dir())?)?.environment
+                == ctx.config.worker_environment,
+            "a remote build needs the worker environment of repo.kdl"
         );
-        external.clone()
+        Publisher::Remote(Remote::open(ctx, options, &builder_pub)?)
     } else {
-        ensure_keypair(&ctx.keys_dir(), &ctx.config.publisher)?.0
+        Publisher::Local(LocalPublisher::prepare(ctx, builder_pub)?)
     };
-
     fs::create_dir_all(ctx.source_cache_dir())?;
     fs::create_dir_all(ctx.bundles_dir())?;
     fs::create_dir_all(ctx.logs_dir())?;
     fs::create_dir_all(ctx.work_dir())?;
     fs::create_dir_all(&ctx.scratch_dir)?;
-
-    let policy_path = repo.join("publish-policy.kdl");
-    if ctx.track.is_none() {
-        ensure_repository(
-            &repo,
-            &ctx.config.publisher,
-            &pub_key,
-            &ctx.publisher_trust_root(),
-        )?;
-        fs::copy(&builder_pub, repo.join("builder-public.der"))?;
-        ensure_policy(&policy_path, &ctx.config.publisher)?;
-    }
-
-    let newer_repos = collect_newer_track_repos(ctx)?;
 
     let track_label = ctx
         .track
@@ -280,27 +260,120 @@ pub(crate) fn build_tree(ctx: &TreeContext, opts: &TreeBuildOptions) -> Result<T
         &plan,
         max_concurrent,
         opts.keep_going,
-        |idx| check_recipe_ready(ctx, &plan[idx].recipe, &plan[idx].dir),
+        |idx| check_recipe_ready(ctx, &publisher, &plan[idx].recipe, &plan[idx].dir),
         |idx, recipe_sha, slot| {
             build_and_publish_one(
                 ctx,
                 &plan[idx].recipe,
                 &plan[idx].dir,
                 &recipe_sha,
-                &newer_repos,
+                &publisher,
                 &worker_budget,
                 slot,
                 &builder_key,
-                &builder_pub,
-                &pub_key,
-                &policy_path,
                 opts.check_reproducible,
             )
         },
     );
 
-    report.catalog = read_current_opt(&repo)?;
+    report.catalog = read_current_opt(&ctx.repo_dir())?;
     Ok(report)
+}
+
+/// Where a tree build publishes.
+enum Publisher {
+    Local(LocalPublisher),
+    Remote(Remote),
+}
+
+/// The repository in this tree's cache, signed on this machine.
+struct LocalPublisher {
+    key: PathBuf,
+    builder_pub: PathBuf,
+    policy: PathBuf,
+    /// Repositories that must stay ahead of this track.
+    newer_repos: Vec<PathBuf>,
+}
+
+impl LocalPublisher {
+    /// Create the repository, its key and its policy as needed. A track's
+    /// repository must exist.
+    fn prepare(ctx: &TreeContext, builder_pub: PathBuf) -> Result<Self> {
+        let repo = ctx.repo_dir();
+        if let Some(track) = &ctx.track {
+            ensure!(
+                repo.join("current").is_file(),
+                "track {track} has no repository at {}; mint it first with canopa-tools mint-track",
+                repo.display()
+            );
+        }
+        let key = if let Some(external) = &ctx.signing_key_override {
+            ensure!(
+                external.is_file(),
+                "no signing key at {}",
+                external.display()
+            );
+            external.clone()
+        } else {
+            ensure_keypair(&ctx.keys_dir(), &ctx.config.publisher)?.0
+        };
+        let policy = repo.join("publish-policy.kdl");
+        if ctx.track.is_none() {
+            ensure_repository(
+                &repo,
+                &ctx.config.publisher,
+                &key,
+                &ctx.publisher_trust_root(),
+            )?;
+            fs::copy(&builder_pub, repo.join("builder-public.der"))?;
+            ensure_policy(&policy, &ctx.config.publisher)?;
+        }
+        Ok(Self {
+            key,
+            builder_pub,
+            policy,
+            newer_repos: collect_newer_track_repos(ctx)?,
+        })
+    }
+
+    /// Publish the bundle `next` of a recipe and make it the recipe's current
+    /// bundle. `recipe_sha` is the digest of the recipe before it was pinned.
+    fn publish(
+        &self,
+        ctx: &TreeContext,
+        dir_str: &str,
+        recipe_sha: &str,
+        packages: &[(String, String)],
+        next: &Path,
+    ) -> Result<()> {
+        let built_recipe_sha = sha256_file(&next.join("build.kdl"))?;
+        let _lock = acquire_lock(&ctx.publish_lock_path(), true)?;
+        for (name, version) in packages {
+            approve_in_policy(&self.policy, name, version, &built_recipe_sha, None)?;
+        }
+        cps::publish_bundle(&Publication {
+            repo: &ctx.repo_dir(),
+            key: &self.key,
+            builder_key: &self.builder_pub,
+            recipe_sha256: &built_recipe_sha,
+            source_cache: &ctx.source_cache_dir(),
+            bundle: next,
+        })
+        .with_context(|| format!("publication failed for {dir_str}"))?;
+
+        let bundle = next.with_extension("");
+        let published_stamp = next.with_extension("published");
+        let recipe_stamp = next.with_extension("recipe");
+        if bundle.exists() {
+            fs::remove_dir_all(&bundle)?;
+        }
+        let _ = fs::remove_file(&published_stamp);
+        let _ = fs::remove_file(&recipe_stamp);
+        fs::rename(next, &bundle)?;
+        fs::write(&published_stamp, format!("{built_recipe_sha}\n"))?;
+        fs::write(&recipe_stamp, format!("{recipe_sha}\n"))?;
+        write_published_tsv(&ctx.state_dir)
+    }
 }
 
 /// Write a publish policy that only accepts builds signed with the repository's
@@ -664,6 +737,7 @@ fn skip_dependents(
 
 fn check_recipe_ready(
     ctx: &TreeContext,
+    publisher: &Publisher,
     recipe: &Path,
     dir_str: &str,
 ) -> Result<ReadyCheck<String>> {
@@ -678,10 +752,15 @@ fn check_recipe_ready(
     );
 
     let recipe_sha = sha256_file(recipe)?;
-    if published_stamp.is_file()
-        && recipe_stamp.is_file()
-        && fs::read_to_string(&recipe_stamp)?.trim() == recipe_sha
-    {
+    let published = match publisher {
+        Publisher::Remote(remote) => remote.has_published(ctx, recipe)?,
+        Publisher::Local(_) => {
+            published_stamp.is_file()
+                && recipe_stamp.is_file()
+                && fs::read_to_string(&recipe_stamp)?.trim() == recipe_sha
+        }
+    };
+    if published {
         return Ok(ReadyCheck::UpToDate);
     }
     Ok(ReadyCheck::NeedsBuild(recipe_sha))
@@ -693,13 +772,10 @@ fn build_and_publish_one(
     recipe: &Path,
     dir_str: &str,
     recipe_sha: &str,
-    newer_repos: &[PathBuf],
+    publisher: &Publisher,
     worker_budget: &WorkerBudget,
     slot: BuildSlot,
     builder_key: &Path,
-    builder_pub: &Path,
-    pub_key: &Path,
-    policy_path: &Path,
     check_reproducible: bool,
 ) -> std::result::Result<(), BuildFailure> {
     let slug = dir_str.replace('/', "-");
@@ -712,13 +788,10 @@ fn build_and_publish_one(
         &slug,
         &log_path,
         recipe_sha,
-        newer_repos,
+        publisher,
         worker_budget,
         slot,
         builder_key,
-        builder_pub,
-        pub_key,
-        policy_path,
         check_reproducible,
         &mut build_failed,
     )
@@ -736,23 +809,31 @@ fn build_and_publish_inner(
     slug: &str,
     log_path: &Path,
     recipe_sha: &str,
-    newer_repos: &[PathBuf],
+    publisher: &Publisher,
     worker_budget: &WorkerBudget,
     slot: BuildSlot,
     builder_key: &Path,
-    builder_pub: &Path,
-    pub_key: &Path,
-    policy_path: &Path,
     check_reproducible: bool,
     build_failed: &mut bool,
 ) -> Result<()> {
-    let bundle = ctx.bundles_dir().join(slug);
     let next = ctx.bundles_dir().join(format!("{slug}.next"));
-    let published_stamp = ctx.bundles_dir().join(format!("{slug}.published"));
-    let recipe_stamp = ctx.bundles_dir().join(format!("{slug}.recipe"));
 
-    if ctx.track.is_some() {
-        let problems = check_newest_first(recipe, newer_repos)?;
+    // A bundle that was built but not published, because the connection or the
+    // publishing machine failed, is submitted again.
+    if let Publisher::Remote(remote) = publisher
+        && next.is_dir()
+        && let environment = ctx.config.worker_environment.as_deref()
+        && match_recipe(ctx, recipe, &next.join("build.kdl"), environment)?.is_some()
+    {
+        eprintln!("==> submitting the earlier build of {dir_str}");
+        return remote.publish(ctx, dir_str, &next);
+    }
+
+    // The publishing machine of a remote build checks this itself.
+    if let Publisher::Local(local) = publisher
+        && ctx.track.is_some()
+    {
+        let problems = check_newest_first(recipe, &local.newer_repos)?;
         ensure!(
             problems.is_empty(),
             "newest-first check failed (publish a higher version in rolling/newer tracks first):\n  {}",
@@ -827,32 +908,10 @@ fn build_and_publish_inner(
     let built_packages = bundle_packages(&next, &ctx.config.forbid_prefixes)
         .with_context(|| format!("checking the bundle of {dir_str}"))?;
 
-    let built_recipe_sha = sha256_file(&next.join("build.kdl"))?;
-    let _lock = acquire_lock(&ctx.publish_lock_path(), true)?;
-    for (name, version) in &built_packages {
-        approve_in_policy(policy_path, name, version, &built_recipe_sha, None)?;
+    match publisher {
+        Publisher::Local(local) => local.publish(ctx, dir_str, recipe_sha, &built_packages, &next),
+        Publisher::Remote(remote) => remote.publish(ctx, dir_str, &next),
     }
-
-    cps::publish_bundle(&Publication {
-        repo: &ctx.repo_dir(),
-        key: pub_key,
-        builder_key: builder_pub,
-        recipe_sha256: &built_recipe_sha,
-        source_cache: &ctx.source_cache_dir(),
-        bundle: &next,
-    })
-    .with_context(|| format!("publication failed for {dir_str}"))?;
-
-    if bundle.exists() {
-        fs::remove_dir_all(&bundle)?;
-    }
-    let _ = fs::remove_file(&published_stamp);
-    let _ = fs::remove_file(&recipe_stamp);
-    fs::rename(&next, &bundle)?;
-    fs::write(&published_stamp, format!("{built_recipe_sha}\n"))?;
-    fs::write(&recipe_stamp, format!("{recipe_sha}\n"))?;
-    write_published_tsv(&ctx.state_dir)?;
-    Ok(())
 }
 
 /// Install published packages into a fresh scratch image under `unshare` and

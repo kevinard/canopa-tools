@@ -51,7 +51,9 @@ jobs:
           path: cps
           persist-credentials: false
       - name: Build CPS's pinned test environment
-        run: docker build --target transactions -t cps-ci cps/ci
+        run: |
+          docker build --target transactions -t cps-ci cps/ci
+          printf 'FROM cps-ci\nRUN pacman -S --noconfirm rsync\n' | docker build -t cps-ci -
       - name: Allow unprivileged Bubblewrap sandboxes
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Fetch dependencies
