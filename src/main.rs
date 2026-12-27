@@ -9,6 +9,7 @@ mod cps;
 mod kdl;
 mod lint;
 mod policy;
+mod receive;
 mod tracks;
 mod tree;
 mod updates;
@@ -21,6 +22,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use build::{TreeBuildOptions, build_image, build_tree, try_build, update_pins};
 use bump::bump_recipe;
 use lint::{check_tree, lint_tree};
+use receive::receive;
 use tracks::{mint_track, resign_track};
 use tree::{TreeContext, TreeOverrides};
 use updates::{CheckUpdatesOptions, UpdateFormat, check_updates, render_report};
@@ -139,6 +141,19 @@ enum Command {
         /// Optional subset of recipes (CATEGORY/NAME) and their transitive predecessors
         #[arg(value_name = "RECIPE")]
         recipes: Vec<String>,
+    },
+    /// Publish the bundles that a separate builder uploaded, if their recipes are in Git
+    Receive {
+        #[command(flatten)]
+        tree: TreeArgs,
+        /// Catalog signing key: PATH or command:DESCRIPTOR [default: $CPS_TREE_KEY or .cache/keys/<publisher>.der]
+        #[arg(long, value_name = "KEY")]
+        key: Option<PathBuf>,
+        /// Branch of origin whose recipes are approved [default: main, or the track's release branch]
+        #[arg(long)]
+        branch: Option<String>,
+        /// Directory the builder uploads to
+        inbox: PathBuf,
     },
     /// Branch a numeric release track repository, Git branch, and tag from rolling
     MintTrack {
@@ -307,6 +322,15 @@ fn run(command: Command) -> Result<ExitCode> {
             if !report.failed.is_empty() {
                 return Ok(ExitCode::FAILURE);
             }
+        }
+        Command::Receive {
+            tree,
+            key,
+            branch,
+            inbox,
+        } => {
+            let ctx = tree.load(key)?;
+            receive(&ctx, &inbox, branch.as_deref())?;
         }
         Command::MintTrack { tree, key, name } => {
             let ctx = tree.load(key)?;

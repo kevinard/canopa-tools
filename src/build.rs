@@ -13,7 +13,7 @@ use std::{
     sync::mpsc,
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use kdl::KdlDocument;
 use sha2::{Digest, Sha256};
 
@@ -246,13 +246,7 @@ pub(crate) fn build_tree(ctx: &TreeContext, opts: &TreeBuildOptions) -> Result<T
             &ctx.publisher_trust_root(),
         )?;
         fs::copy(&builder_pub, repo.join("builder-public.der"))?;
-        if !policy_path.is_file() {
-            let policy = format!(
-                "schema-version 1 kind=\"publish-policy\"\npublisher {} archive-build-inputs=#true require-source-archives=#true {{\n    builder-key \"builder-public.der\"\n}}\n",
-                kdl_quote(&ctx.config.publisher)
-            );
-            write_file_atomic(&policy_path, policy.as_bytes())?;
-        }
+        ensure_policy(&policy_path, &ctx.config.publisher)?;
     }
 
     let newer_repos = collect_newer_track_repos(ctx)?;
@@ -307,6 +301,19 @@ pub(crate) fn build_tree(ctx: &TreeContext, opts: &TreeBuildOptions) -> Result<T
 
     report.catalog = read_current_opt(&repo)?;
     Ok(report)
+}
+
+/// Write a publish policy that only accepts builds signed with the repository's
+/// `builder-public.der`, unless there is a policy already.
+pub(crate) fn ensure_policy(policy_path: &Path, publisher: &str) -> Result<()> {
+    if policy_path.is_file() {
+        return Ok(());
+    }
+    let policy = format!(
+        "schema-version 1 kind=\"publish-policy\"\npublisher {} archive-build-inputs=#true require-source-archives=#true {{\n    builder-key \"builder-public.der\"\n}}\n",
+        kdl_quote(publisher)
+    );
+    write_file_atomic(policy_path, policy.as_bytes())
 }
 
 /// Copy the recipe tree into a new directory under `work_dir` for one tree
@@ -817,43 +824,13 @@ fn build_and_publish_inner(
         .with_context(|| format!("build failed for {dir_str}; see {}", log_path.display()))?;
     }
 
-    let manifests_dir = next.join("manifests");
-    let mut built_packages = Vec::new();
-    for path in collect_bundle_manifests(&manifests_dir)? {
-        let text = fs::read_to_string(&path)?;
-        for forbidden in &ctx.config.forbid_prefixes {
-            for line in text.lines() {
-                let trimmed = line.trim_start();
-                if let Some(rest) = ["file ", "dir ", "symlink ", "hardlink "]
-                    .iter()
-                    .find_map(|p| trimmed.strip_prefix(p))
-                    && let Some(path_rest) = rest.strip_prefix('"')
-                    && let Some(end) = path_rest.find('"')
-                {
-                    let target = &path_rest[..end];
-                    if target == forbidden
-                        || target
-                            .strip_prefix(forbidden.as_str())
-                            .is_some_and(|t| t.starts_with('/'))
-                    {
-                        bail!("{dir_str} ships forbidden path /{target}");
-                    }
-                }
-            }
-        }
-        let (name, version) = parse_manifest_header(&text)
-            .with_context(|| format!("cannot read package header of {}", path.display()))?;
-        built_packages.push((name, version));
-    }
-    ensure!(
-        !built_packages.is_empty(),
-        "bundle for {dir_str} contains no package manifests"
-    );
+    let built_packages = bundle_packages(&next, &ctx.config.forbid_prefixes)
+        .with_context(|| format!("checking the bundle of {dir_str}"))?;
 
     let built_recipe_sha = sha256_file(&next.join("build.kdl"))?;
     let _lock = acquire_lock(&ctx.publish_lock_path(), true)?;
     for (name, version) in &built_packages {
-        approve_in_policy(policy_path, name, version, &built_recipe_sha)?;
+        approve_in_policy(policy_path, name, version, &built_recipe_sha, None)?;
     }
 
     cps::publish_bundle(&Publication {
@@ -988,11 +965,12 @@ pub(crate) fn build_image(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-struct ActivePublisher {
-    publisher: String,
-    repo: PathBuf,
-    trust_root: PathBuf,
-    catalog: String,
+/// A publisher whose catalog a recipe's toolchain is pinned to.
+pub(crate) struct ActivePublisher {
+    pub(crate) publisher: String,
+    pub(crate) repo: PathBuf,
+    pub(crate) trust_root: PathBuf,
+    pub(crate) catalog: String,
 }
 
 /// Snapshot active upstream and self catalogs while holding a shared lock on
@@ -1047,7 +1025,7 @@ fn active_toolchain_publishers(ctx: &TreeContext) -> Result<Vec<ActivePublisher>
     Ok(out)
 }
 
-fn pin_toolchain(recipe: &Path, publishers: &[ActivePublisher]) -> Result<()> {
+pub(crate) fn pin_toolchain(recipe: &Path, publishers: &[ActivePublisher]) -> Result<()> {
     let text = fs::read_to_string(recipe)?;
     let mut rewritten = String::with_capacity(text.len() + 256);
     for line in text.split_inclusive('\n') {
@@ -1078,7 +1056,10 @@ fn pin_toolchain(recipe: &Path, publishers: &[ActivePublisher]) -> Result<()> {
     )
 }
 
-fn write_toolchain_config(dest: &Path, publishers: &[ActivePublisher]) -> Result<PathBuf> {
+pub(crate) fn write_toolchain_config(
+    dest: &Path,
+    publishers: &[ActivePublisher],
+) -> Result<PathBuf> {
     let mut cfg = String::from("schema-version 1 kind=\"toolchain-config\"\n");
     for p in publishers {
         cfg.push_str(&format!(
@@ -1335,6 +1316,40 @@ fn run_cps_build(
     Ok(())
 }
 
+/// The name and version of every package in a bundle, none of which may ship a
+/// path under `forbid_prefixes`.
+pub(crate) fn bundle_packages(
+    bundle: &Path,
+    forbid_prefixes: &[String],
+) -> Result<Vec<(String, String)>> {
+    let mut packages = Vec::new();
+    for path in collect_bundle_manifests(&bundle.join("manifests"))? {
+        let text = fs::read_to_string(&path)?;
+        let shipped = text.lines().filter_map(|line| {
+            ["file ", "dir ", "symlink ", "hardlink "]
+                .iter()
+                .find_map(|node| line.trim_start().strip_prefix(node))?
+                .strip_prefix('"')?
+                .split_once('"')
+                .map(|(path, _)| path)
+        });
+        for target in shipped {
+            ensure!(
+                !forbid_prefixes
+                    .iter()
+                    .any(|prefix| Path::new(target).starts_with(prefix)),
+                "forbidden path /{target}"
+            );
+        }
+        packages.push(
+            parse_manifest_header(&text)
+                .with_context(|| format!("cannot read package header of {}", path.display()))?,
+        );
+    }
+    ensure!(!packages.is_empty(), "no package manifests");
+    Ok(packages)
+}
+
 /// Recursively collect every `.kdl` manifest file under a bundle's `manifests/`
 /// directory (bundles nest manifests by package name, e.g. `system/cps.kdl`).
 fn collect_bundle_manifests(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -1357,7 +1372,16 @@ fn collect_bundle_manifests(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn approve_in_policy(policy_path: &Path, name: &str, version: &str, sha: &str) -> Result<()> {
+/// Approve the recipe digest `sha` for one package version, replacing its
+/// earlier approval. With a `toolchain` configuration, `cps` also resolves the
+/// recipe's toolchain itself and requires the attested one to equal it.
+pub(crate) fn approve_in_policy(
+    policy_path: &Path,
+    name: &str,
+    version: &str,
+    sha: &str,
+    toolchain: Option<&Path>,
+) -> Result<()> {
     let text = fs::read_to_string(policy_path)
         .with_context(|| format!("reading {}", policy_path.display()))?;
     let prefix = format!("    approve \"{name}\" version=\"{version}\" ");
@@ -1366,7 +1390,11 @@ fn approve_in_policy(policy_path: &Path, name: &str, version: &str, sha: &str) -
         .filter(|line| !line.starts_with(&prefix))
         .map(str::to_owned)
         .collect();
-    let new_line = format!("    approve \"{name}\" version=\"{version}\" sha256=\"{sha}\"");
+    let toolchain = toolchain
+        .map(|path| format!(" toolchain-config={}", kdl_quote(&path.to_string_lossy())))
+        .unwrap_or_default();
+    let new_line =
+        format!("    approve \"{name}\" version=\"{version}\" sha256=\"{sha}\"{toolchain}");
     if let Some(last) = lines.last()
         && last.trim() == "}"
     {
@@ -1484,7 +1512,7 @@ fn plan_recipes(
     Ok(planned)
 }
 
-fn collect_newer_track_repos(ctx: &TreeContext) -> Result<Vec<PathBuf>> {
+pub(crate) fn collect_newer_track_repos(ctx: &TreeContext) -> Result<Vec<PathBuf>> {
     let Some(name) = ctx.track.as_deref() else {
         return Ok(Vec::new());
     };
@@ -1976,6 +2004,7 @@ mod tests {
                             &format!("apps/p-{i}-{step}"),
                             "1.0.0-1",
                             &digest,
+                            None,
                         )?;
                         write_published_tsv(&ctx.state_dir)?;
                     }
