@@ -23,10 +23,10 @@ use crate::{
     cps::{self, Publication},
     kdl::document,
     tree::{
-        TreeContext, UNPINNED_DIGEST, acquire_lock, acquire_shared_lock, copy_dir_all,
-        discover_recipe_files, ensure_keypair, ensure_repository, git_ref_exists, git_stdout,
-        kdl_quote, parse_manifest_header, read_current_opt, sha256_file, write_file_atomic,
-        write_published_tsv,
+        ResolvedUpstream, TreeContext, UNPINNED_DIGEST, acquire_lock, acquire_shared_lock,
+        copy_dir_all, discover_recipe_files, ensure_keypair, ensure_repository, git_ref_exists,
+        git_stdout, kdl_quote, parse_manifest_header, read_current_opt, sha256_file,
+        write_file_atomic, write_published_tsv,
     },
 };
 
@@ -855,6 +855,60 @@ fn build_and_publish_inner(
     Ok(())
 }
 
+/// The upstream repositories, then this tree's own, all of which must have a
+/// published catalog.
+pub(crate) fn published_repositories(ctx: &TreeContext) -> Result<Vec<ResolvedUpstream>> {
+    let own = ResolvedUpstream {
+        publisher: ctx.config.publisher.clone(),
+        repo: ctx.repo_dir(),
+        trust_root: ctx.publisher_trust_root(),
+    };
+    let published =
+        |repo: &ResolvedUpstream| repo.repo.join("current").is_file() && repo.trust_root.is_file();
+    ensure!(
+        published(&own),
+        "nothing is published in {} yet; run canopa-tools build",
+        own.publisher
+    );
+    for up in &ctx.upstreams {
+        ensure!(
+            published(up),
+            "no {} repository at {}; build upstream first",
+            up.publisher,
+            up.repo.display()
+        );
+    }
+    Ok(ctx.upstreams.iter().cloned().chain([own]).collect())
+}
+
+/// An image configuration for this machine's architecture, with image-wide
+/// facet rules and its publishers in search order.
+pub(crate) fn image_config(
+    track: Option<&str>,
+    facets: &BTreeMap<String, bool>,
+    publishers: &[ResolvedUpstream],
+) -> String {
+    let mut config = format!(
+        "schema-version 1 kind=\"image-config\"\narchitecture {}\n",
+        kdl_quote(env::consts::ARCH)
+    );
+    for (facet, enabled) in facets {
+        config.push_str(&format!("facet {} #{enabled}\n", kdl_quote(facet)));
+    }
+    let track = track
+        .map(|track| format!(" track={}", kdl_quote(track)))
+        .unwrap_or_default();
+    for publisher in publishers {
+        config.push_str(&format!(
+            "publisher {}{track} {{\n    repository {}\n    trust-root {}\n}}\n",
+            kdl_quote(&publisher.publisher),
+            kdl_quote(&publisher.repo.to_string_lossy()),
+            kdl_quote(&publisher.trust_root.to_string_lossy())
+        ));
+    }
+    config
+}
+
 /// Install published packages into a fresh scratch image under `unshare` and
 /// run `cps verify --runtime` and `cps verify --pristine`.
 pub(crate) fn build_image(
@@ -865,21 +919,7 @@ pub(crate) fn build_image(
     let image_root = root
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.cache.join("image"));
-    let repo = ctx.repo_dir();
-    let self_trust = ctx.publisher_trust_root();
-    ensure!(
-        repo.join("current").is_file() && self_trust.is_file(),
-        "nothing is published in {} yet; run canopa-tools build",
-        ctx.config.publisher
-    );
-    for up in &ctx.upstreams {
-        ensure!(
-            up.repo.join("current").is_file() && up.trust_root.is_file(),
-            "no {} repository at {}; build upstream first",
-            up.publisher,
-            up.repo.display()
-        );
-    }
+    let publishers = published_repositories(ctx)?;
 
     let mut install_pkgs: Vec<String> = packages.to_vec();
     if install_pkgs.is_empty() {
@@ -906,32 +946,7 @@ pub(crate) fn build_image(
     }
     ensure!(!install_pkgs.is_empty(), "no packages to install");
 
-    let arch = env::consts::ARCH;
-    let track_attr = ctx
-        .track
-        .as_deref()
-        .map(|t| format!(" track={}", kdl_quote(t)))
-        .unwrap_or_default();
-
-    let mut cfg = format!(
-        "schema-version 1 kind=\"image-config\"\narchitecture {}\n",
-        kdl_quote(arch)
-    );
-    for up in &ctx.upstreams {
-        cfg.push_str(&format!(
-            "publisher {}{track_attr} {{\n    repository {}\n    trust-root {}\n}}\n",
-            kdl_quote(&up.publisher),
-            kdl_quote(&up.repo.to_string_lossy()),
-            kdl_quote(&up.trust_root.to_string_lossy())
-        ));
-    }
-    cfg.push_str(&format!(
-        "publisher {}{track_attr} {{\n    repository {}\n    trust-root {}\n}}\n",
-        kdl_quote(&ctx.config.publisher),
-        kdl_quote(&repo.to_string_lossy()),
-        kdl_quote(&self_trust.to_string_lossy())
-    ));
-
+    let cfg = image_config(ctx.track.as_deref(), &BTreeMap::new(), &publishers);
     let config_path = ctx.state_dir.join("image.kdl");
     fs::create_dir_all(&ctx.state_dir)?;
     fs::write(&config_path, cfg)?;

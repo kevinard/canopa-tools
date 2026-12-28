@@ -6,6 +6,7 @@ mod build;
 mod bump;
 mod config;
 mod cps;
+mod iso;
 mod kdl;
 mod lint;
 mod policy;
@@ -21,6 +22,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use build::{TreeBuildOptions, build_image, build_tree, try_build, update_pins};
 use bump::bump_recipe;
+use iso::IsoOptions;
 use lint::{check_tree, lint_tree};
 use receive::receive;
 use tracks::{mint_track, resign_track};
@@ -185,6 +187,41 @@ enum Command {
         root: Option<PathBuf>,
         /// Packages to install (default: all published non-build/* packages)
         #[arg(value_name = "PACKAGE")]
+        packages: Vec<String>,
+    },
+    /// Write a live installation medium that boots as a USB stick and as a CD
+    Iso {
+        #[command(flatten)]
+        tree: TreeArgs,
+        /// New ISO file to write
+        #[arg(short, long, value_name = "FILE")]
+        output: PathBuf,
+        /// Volume label of the CD [default: the publisher's name]
+        #[arg(long)]
+        label: Option<String>,
+        /// Size of the medium in GiB
+        #[arg(long, value_name = "GIB", default_value_t = 16,
+              value_parser = clap::value_parser!(u64).range(1..=1024))]
+        size: u64,
+        /// Copy the contents of DIR onto the live root, owned by root
+        #[arg(long, value_name = "DIR")]
+        files: Option<PathBuf>,
+        /// Set an image-wide facet rule, such as debug.symbols=false (repeatable)
+        #[arg(long = "facet", value_name = "FACET=BOOL", value_parser = parse_facet)]
+        facets: Vec<(String, bool)>,
+        /// More kernel arguments for the live system
+        #[arg(
+            long,
+            value_name = "ARGS",
+            default_value = "",
+            allow_hyphen_values = true
+        )]
+        options: String,
+        /// Set once the command runs in its own namespaces
+        #[arg(long, hide = true)]
+        in_namespace: bool,
+        /// Packages of the live system and of its offline bundle
+        #[arg(required = true, value_name = "PACKAGE")]
         packages: Vec<String>,
     },
     /// Check recipes for newer upstream releases using nvchecker
@@ -352,6 +389,34 @@ fn run(command: Command) -> Result<ExitCode> {
             let ctx = tree.load(None)?;
             build_image(&ctx, root.as_deref(), &packages)?;
         }
+        Command::Iso {
+            tree,
+            output,
+            label,
+            size,
+            files,
+            facets,
+            options,
+            in_namespace,
+            packages,
+        } => {
+            if !in_namespace {
+                return Err(iso::enter_namespace());
+            }
+            let ctx = tree.load(None)?;
+            iso::build_iso(
+                &ctx,
+                &IsoOptions {
+                    output,
+                    label,
+                    size_gib: size,
+                    files,
+                    facets: facets.into_iter().collect(),
+                    kernel_options: options,
+                    packages,
+                },
+            )?;
+        }
         Command::CheckUpdates {
             tree,
             policy,
@@ -408,6 +473,14 @@ fn parse_upstream(value: &str) -> std::result::Result<(String, PathBuf), String>
         }
         _ => Err("expected PUBLISHER=CACHE_DIR".to_owned()),
     }
+}
+
+fn parse_facet(value: &str) -> std::result::Result<(String, bool), String> {
+    value
+        .split_once('=')
+        .filter(|(facet, _)| !facet.is_empty())
+        .and_then(|(facet, enabled)| Some((facet.to_owned(), enabled.parse().ok()?)))
+        .ok_or_else(|| "expected FACET=true or FACET=false".to_owned())
 }
 
 fn parse_jobs(raw: &str) -> std::result::Result<usize, String> {
