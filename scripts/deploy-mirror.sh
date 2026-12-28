@@ -8,6 +8,7 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 # `cps repo deploy`, which needs the targets, snapshot, and timestamp keys.
 # Adding "refresh" runs `cps repo refresh`, which re-signs the timestamp, and
 # the snapshot when it would expire first, for the catalog already deployed.
+# With CPS_MIRROR_UPLOAD, the web root is then copied to static hosting.
 mode=deploy
 if [[ $# == 4 && $4 == refresh ]]; then
     mode=refresh
@@ -15,6 +16,30 @@ if [[ $# == 4 && $4 == refresh ]]; then
 fi
 [[ $# == 3 && $3 =~ ^[0-9a-f]{64}$ ]] || fail 'Expected REPO PUBLISHER CATALOG_SHA256 [refresh]'
 cps=${CPS_BIN:?Set CPS_BIN to the built CPS executable}
+
+# CPS_MIRROR_UPLOAD is a command that copies the directory {} to the hosting,
+# as in `rclone copy {} remote:bucket`, without deleting anything there. It runs
+# once per step, in the order CPS itself writes a web root, so that clients never
+# see metadata whose files are missing.
+upload() {
+    local web=$CPS_MIRROR_DIR step
+    # Beside the web root, on its filesystem, because the steps are hard links.
+    stage=$(mktemp -d -- "$(dirname -- "$(realpath -e -- "$web")")/.cps-upload.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    # Public modes, for uploads that keep them.
+    install -d -m 0755 -- "$stage"/{roots,timestamp,descriptor} "$stage"/{roots,timestamp}/metadata
+    cp -al -- "$web" "$stage/files"
+    mv -- "$stage"/files/metadata/*.root.json "$stage/roots/metadata/"
+    mv -- "$stage/files/metadata/timestamp.json" "$stage/timestamp/metadata/"
+    mv -- "$stage/files/publisher.json" "$stage/descriptor/"
+    for step in files roots timestamp descriptor; do
+        bash -euc "${CPS_MIRROR_UPLOAD//\{\}/\"\$1\"}" upload "$stage/$step" ||
+            fail "Uploading the $step failed. Run the refresh to try again."
+    done
+}
+if [[ -n ${CPS_MIRROR_UPLOAD:-} && $CPS_MIRROR_UPLOAD != *{}* ]]; then
+    fail 'CPS_MIRROR_UPLOAD needs {} for the directory'
+fi
 
 # CPS_MIRROR_TUF_KEYS holds ROLE.pem, ROLE.der, ROLE.signer.kdl, or their
 # ROLE-NAME forms for each TUF role. List several keys to meet a threshold.
@@ -41,16 +66,18 @@ if [[ -n ${CPS_MIRROR_SNAPSHOT_LIFETIME:-} ]]; then
 fi
 
 if [[ $mode == refresh ]]; then
-    exec "$cps" repo refresh "${args[@]}" --catalog "$3"
+    "$cps" repo refresh "${args[@]}" --catalog "$3"
+else
+    args+=(--catalog "$3" --objects-threshold "${CPS_MIRROR_OBJECTS_THRESHOLD:-1}")
+    if [[ -n ${CPS_MIRROR_TARGETS_LIFETIME:-} ]]; then
+        args+=(--targets-lifetime "$CPS_MIRROR_TARGETS_LIFETIME")
+    fi
+    if [[ -n ${CPS_MIRROR_INITIAL_VERSION:-} ]]; then
+        args+=(--initial-version "$CPS_MIRROR_INITIAL_VERSION")
+    fi
+    if [[ -n ${CPS_MIRROR_LIST:-} ]]; then
+        args+=(--mirror-list "$CPS_MIRROR_LIST")
+    fi
+    "$cps" repo deploy "${args[@]}"
 fi
-args+=(--catalog "$3" --objects-threshold "${CPS_MIRROR_OBJECTS_THRESHOLD:-1}")
-if [[ -n ${CPS_MIRROR_TARGETS_LIFETIME:-} ]]; then
-    args+=(--targets-lifetime "$CPS_MIRROR_TARGETS_LIFETIME")
-fi
-if [[ -n ${CPS_MIRROR_INITIAL_VERSION:-} ]]; then
-    args+=(--initial-version "$CPS_MIRROR_INITIAL_VERSION")
-fi
-if [[ -n ${CPS_MIRROR_LIST:-} ]]; then
-    args+=(--mirror-list "$CPS_MIRROR_LIST")
-fi
-exec "$cps" repo deploy "${args[@]}"
+if [[ -n ${CPS_MIRROR_UPLOAD:-} ]]; then upload; fi

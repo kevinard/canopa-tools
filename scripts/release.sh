@@ -66,16 +66,29 @@ signing_keys() {
     (( ${#signing[@]} > 0 )) || fail 'Set CPS_RELEASE_SIGNING_KEY'
 }
 
-deploy_catalog() {
+# Deployments and refreshes wait for each other, so that a slow upload cannot
+# replace a newer timestamp with its own.
+lock_mirror() {
+    exec {mirror_lock}> "$repo/.ci-mirror.lock"
+    flock "$mirror_lock"
+}
+
+record_deployed() {
     local marker
-    [[ $(current) == "$1" ]] || fail 'The repository advanced before deployment'
-    env -u CPS_RELEASE_SIGNING_KEY "$deploy" "$repo" "$publisher" "$1" || return
-    [[ $(current) == "$1" ]] || fail 'The repository advanced during deployment'
     marker=$(mktemp "$repo/.ci-deployed.XXXXXX")
     if ! { printf '%s\n' "$1" > "$marker" && mv -T -- "$marker" "$repo/.ci-deployed-catalog"; }; then
         rm -f -- "$marker"
         fail 'Cannot record the deployed catalog'
     fi
+}
+
+deploy_catalog() {
+    lock_mirror
+    [[ $(current) == "$1" ]] || fail 'The repository advanced before deployment'
+    # Packages can be published again during a long upload. The adapter deploys
+    # exactly this catalog or fails.
+    env -u CPS_RELEASE_SIGNING_KEY "$deploy" "$repo" "$publisher" "$1" || return
+    record_deployed "$1"
     if [[ -n ${CPS_RELEASE_DEPLOYED_OUTPUT:-} ]]; then
         printf 'catalog=%s\n' "$1" >> "$CPS_RELEASE_DEPLOYED_OUTPUT"
     fi
@@ -216,15 +229,17 @@ case ${1:-} in
         timestamp=$mirror/metadata/timestamp.json
         deployed=$repo/.ci-deployed-catalog
         state=$repo/.tuf-publication.json
-        if [[ ! -e $deployed && ! -L $deployed ]]; then
-            [[ ! -e $state && ! -L $state && ! -e $timestamp && ! -L $timestamp ]] ||
-                fail 'Run deploy-current to record the deployed catalog before refreshing.'
+        lock_mirror
+        if [[ ! -e $deployed && ! -L $deployed && ! -e $state && ! -L $state &&
+            ! -e $timestamp && ! -L $timestamp ]]; then
             printf '%s\n' 'The first mirror deployment is pending.'
             exit 0
         fi
-        base=$(current)
-        digest "$base" && [[ -f $deployed && ! -L $deployed && $(cat "$deployed") == "$base" ]] ||
-            fail 'Refresh requires the current catalog to be recorded as deployed. Complete the deployment with deploy-current first.'
+        # The repository may have published newer catalogs since the deployment.
+        base=
+        if [[ -f $deployed && ! -L $deployed ]]; then
+            base=$(cat "$deployed")
+        fi
         if [[ -e $state || -L $state ]]; then
             [[ -f $state && ! -L $state && -O $state && $(stat -c %a -- "$state") == 600 ]] ||
                 fail 'TUF publication state must be a private file owned by the signer'
@@ -235,8 +250,14 @@ case ${1:-} in
             ' "$state") &&
                 [[ $version =~ ^(0|[1-9][0-9]{0,14})$ ]] ||
                 fail 'Invalid TUF publication state or a different mirror is configured'
+            # This differs from the recorded catalog when an upload failed after
+            # signing. The refresh then completes that deployment.
+            base=$(jq -r '.published.catalog // empty' "$state")
         fi
-        if [[ -f $state && -f $timestamp && ! -L $timestamp ]] &&
+        digest "$base" || fail 'Complete the deployment with deploy-current before refreshing.'
+        # With an upload, always refresh: the last one may have failed after
+        # the web root was renewed.
+        if [[ -z ${CPS_MIRROR_UPLOAD:-} && -f $state && -f $timestamp && ! -L $timestamp ]] &&
             record=$(jq -er --arg mirror "$mirror" --arg base "$base" '
                 select(.format == 1 and .mirror == $mirror and .published.catalog == $base) | .published |
                 select(.expires | strings | test("^[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z$")) |
@@ -247,13 +268,14 @@ case ${1:-} in
             (( expiry > $(date -u --date='+48 hours' +%s) )) &&
             checksum=$(timeout 5 head -c 1048577 -- "$timestamp" | sha256sum) &&
             [[ ${checksum%% *} == "$expected" ]]; then
+            record_deployed "$base"
             printf 'Mirror timestamp is valid until %s.\n' "$expires"
             exit 0
         fi
         # Routine refreshes re-sign metadata for the deployed catalog. The
         # adapter needs no targets key or publisher key for this.
         env -u CPS_RELEASE_SIGNING_KEY "$deploy" "$repo" "$publisher" "$base" refresh
-        [[ $(current) == "$base" ]] || fail 'The repository advanced during the refresh'
+        record_deployed "$base"
         printf 'Refreshed mirror metadata for catalog %s\n' "$base"
         ;;
     *) fail 'Expected prepare, promote, widen, advance, deploy-current, or refresh-mirror' ;;

@@ -73,5 +73,28 @@ the builder prints the reason.
 > **Warning:** A compromised builder can still put harmful files in a package
 > whose recipe is approved. Only a second, independent build reveals that.
 
-Publishing signs a catalog but does not upload it anywhere. Clients see it once
-you [deploy the mirror](releases.md#deploy-and-refresh-the-mirror).
+## Release
+
+Publishing signs a catalog but does not upload it anywhere. Test the packages
+from the publishing repository first. Then release that exact catalog on the
+publishing machine, with the [release variables](releases.md#configure-the-signing-host)
+set:
+
+```sh
+export CPS_BIN=/usr/local/bin/cps CPS_RELEASE_PUBLISHER=canopa
+export CPS_RELEASE_REPO=/srv/canopa/checkout/.cache/rolling/repo
+export CPS_RELEASE_DEPLOY=/opt/canopa-tools/scripts/deploy-mirror.sh
+export CPS_MIRROR_DIR=/srv/canopa/web CPS_MIRROR_TUF_ROOT=/etc/cps/canopa.tuf-root.json
+export CPS_MIRROR_TUF_KEYS=/etc/cps/tuf CPS_MIRROR_TRUST_ROOT=$CPS_RELEASE_REPO/trust/1.json
+export CPS_MIRROR_UPLOAD='rclone copy --update --use-server-modtime {} remote:bucket'
+bash /opt/canopa-tools/scripts/release.sh deploy-current CATALOG_SHA256
+```
+
+The release is refused if a newer catalog was published after your test. Run
+`release.sh refresh-mirror` every day with the same variables. It renews the
+released catalog and leaves newer ones private. See
+[Upload to static hosting](releases.md#upload-to-static-hosting).
+
+> **Warning:** A refresh cannot extend the release itself, which expires after
+> 30 days. Release again before then, or set `CPS_MIRROR_TARGETS_LIFETIME` to a
+> longer time.
