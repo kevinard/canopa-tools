@@ -1,15 +1,14 @@
-//! Live installation media. `cps image disk` writes a GPT disk with a Btrfs
-//! root, and `systemd-repart` adds an El Torito header to it, so that one file
-//! boots under UEFI from a USB stick and from a CD.
+//! Live installation media. `systemd-repart` writes a GPT disk with a compressed
+//! read-only root and an El Torito header, so that one file boots under UEFI from
+//! a USB stick and from a CD.
 
 use std::{
     collections::BTreeMap,
     env,
     ffi::OsStr,
     fs,
-    io::Write,
     os::unix::{
-        fs::{FileExt, MetadataExt, PermissionsExt},
+        fs::{MetadataExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -24,9 +23,9 @@ use crate::{
     tree::{ResolvedUpstream, TreeContext},
 };
 
-/// Kernel arguments of every live system. The medium may be read-only and
-/// should start clean on every boot, so changes stay in memory. A live system
-/// has no accounts and nothing to set up: root is logged in on the consoles.
+/// Kernel arguments of every live system. Its root is read-only, so changes stay
+/// in memory. A live system has no accounts and nothing to set up: root is logged
+/// in on the consoles.
 const LIVE_OPTIONS: &str = "ro systemd.volatile=overlay systemd.firstboot=no \
     systemd.mask=systemd-boot-random-seed.service \
     systemd.set_credential=agetty.autologin:root";
@@ -35,19 +34,20 @@ const LIVE_OPTIONS: &str = "ro systemd.volatile=overlay systemd.firstboot=no \
 /// image records these paths instead of the build machine's.
 const REPOSITORIES: &str = "/mnt";
 
-const ESP_OFFSET_MIB: u64 = 1;
-const ESP_SIZE_MIB: u64 = 256;
+/// Compress up to 64 KiB at a time: the default of 4 KiB is many times slower.
+const EROFS_OPTIONS: &str = "-C65536";
 
 pub(crate) struct IsoOptions {
     pub(crate) output: PathBuf,
     /// ISO 9660 volume label, or `None` for the publisher's name.
     pub(crate) label: Option<String>,
-    pub(crate) size_gib: u64,
     /// Directory whose contents are copied onto the live root.
     pub(crate) files: Option<PathBuf>,
     pub(crate) facets: BTreeMap<String, bool>,
     pub(crate) kernel_options: String,
     pub(crate) packages: Vec<String>,
+    /// Packages of the live system that are not in the offline bundle.
+    pub(crate) live_packages: Vec<String>,
 }
 
 /// Run this command again as root of its own user and mount namespaces, or
@@ -75,7 +75,7 @@ pub(crate) fn enter_namespace() -> Error {
 /// `/install` directory holds what installing the same packages offline needs:
 /// the `bundle`, the trust roots, and an `image.kdl` that names both.
 pub(crate) fn build_iso(ctx: &TreeContext, opts: &IsoOptions) -> Result<()> {
-    check_repart()?;
+    check_tools()?;
     let publishers = published_repositories(ctx)?;
     let output = std::path::absolute(&opts.output)?;
     ensure!(
@@ -108,9 +108,7 @@ pub(crate) fn build_iso(ctx: &TreeContext, opts: &IsoOptions) -> Result<()> {
         .prefix(".iso.")
         .tempdir_in(&output_dir)?;
     let work = work.path();
-    let root = work.join("volume/@");
-    let environments = work.join("volume/@environments");
-    fs::create_dir_all(&environments)?;
+    let root = work.join("root");
 
     let publishers = mount_repositories(&publishers)?;
     let config = work.join("image.kdl");
@@ -122,15 +120,7 @@ pub(crate) fn build_iso(ctx: &TreeContext, opts: &IsoOptions) -> Result<()> {
         .arg(&root)
         .arg("--config")
         .arg(&config))?;
-    run(cps::command()?
-        .args(["install", "--root"])
-        .arg(&root)
-        .arg("-y")
-        .args(&opts.packages))?;
-    run(cps::command()?
-        .args(["verify", "--root"])
-        .arg(&root)
-        .arg("--pristine"))?;
+    install_packages(&root, &opts.packages)?;
 
     step("exporting the offline bundle");
     let bundle = work.join("bundle");
@@ -139,6 +129,15 @@ pub(crate) fn build_iso(ctx: &TreeContext, opts: &IsoOptions) -> Result<()> {
         .arg(&root)
         .arg("--export")
         .arg(&bundle))?;
+    if !opts.live_packages.is_empty() {
+        step("adding the packages of the live system alone");
+        install_packages(&root, &opts.live_packages)?;
+    }
+    run(cps::command()?
+        .args(["verify", "--root"])
+        .arg(&root)
+        .arg("--pristine"))?;
+
     let install = root.join("install");
     fs::create_dir(&install)?;
     fs::rename(&bundle, install.join("bundle"))?;
@@ -164,25 +163,16 @@ pub(crate) fn build_iso(ctx: &TreeContext, opts: &IsoOptions) -> Result<()> {
     }
 
     step("writing the disk");
-    let template = work.join("template.raw");
-    let root_partuuid = write_template(&template, &root, opts.size_gib)?;
-    let disk = work.join("disk.raw");
-    run(cps::command()?
-        .args(["image", "disk", "--btrfs-volume"])
-        .arg(work.join("volume"))
-        .arg("--root")
-        .arg(&root)
-        .arg("--environments")
-        .arg(&environments)
-        .arg("--disk")
-        .arg(&template)
-        .args(["--root-partuuid", &root_partuuid, "--output"])
-        .arg(&disk)
-        .arg("--options")
-        .arg(format!("{LIVE_OPTIONS} {}", opts.kernel_options).trim_end())
-        .stdout(Stdio::null()))?;
     let label = opts.label.as_deref().unwrap_or(&ctx.config.publisher);
-    add_boot_catalog(&disk, work, label)?;
+    let root_partuuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    let root_partuuid = root_partuuid.trim();
+    let options = format!(
+        "root=PARTUUID={root_partuuid} {LIVE_OPTIONS} {}",
+        opts.kernel_options
+    );
+    write_esp(&work.join("esp"), &root, label, options.trim_end())?;
+    let disk = work.join("disk.raw");
+    write_disk(&disk, work, label, root_partuuid)?;
 
     fs::set_permissions(&disk, fs::Permissions::from_mode(0o644))?;
     fs::rename(&disk, &output)?;
@@ -190,8 +180,8 @@ pub(crate) fn build_iso(ctx: &TreeContext, opts: &IsoOptions) -> Result<()> {
     Ok(())
 }
 
-/// Fail before the long part when `systemd-repart` cannot write the CD header.
-fn check_repart() -> Result<()> {
+/// Fail before the long part when a tool that writes the disk is missing.
+fn check_tools() -> Result<()> {
     let help = Command::new("systemd-repart")
         .arg("--help")
         .output()
@@ -200,7 +190,19 @@ fn check_repart() -> Result<()> {
         String::from_utf8_lossy(&help.stdout).contains("--el-torito="),
         "systemd-repart is too old: it needs --el-torito, from systemd 261"
     );
+    Command::new("mkfs.erofs")
+        .arg("--version")
+        .output()
+        .context("running mkfs.erofs, from erofs-utils")?;
     Ok(())
+}
+
+fn install_packages(root: &Path, packages: &[String]) -> Result<()> {
+    run(cps::command()?
+        .args(["install", "--root"])
+        .arg(root)
+        .arg("-y")
+        .args(packages))
 }
 
 /// Mount the repositories and copy their trust roots under [`REPOSITORIES`],
@@ -228,71 +230,73 @@ fn mount_repositories(publishers: &[ResolvedUpstream]) -> Result<Vec<ResolvedUps
         .collect()
 }
 
-/// Write a GPT disk with an ESP that holds the live root's systemd-boot, and
-/// return the PARTUUID of the partition left for the root.
-fn write_template(template: &Path, root: &Path, size_gib: u64) -> Result<String> {
-    // mkfs.fat fills the file, which then grows to make room for the root.
-    let file = fs::File::create_new(template)?;
-    let root_offset_mib = ESP_OFFSET_MIB + ESP_SIZE_MIB;
-    // End it with data: `cps image disk` fails on a partition that ends in a hole.
-    file.write_all_at(&[0; 4096], (root_offset_mib << 20) - 4096)?;
-    run(Command::new("mkfs.fat")
-        .args(["-F", "32", "--offset"])
-        .arg((ESP_OFFSET_MIB * 2048).to_string())
-        .arg(template)
-        .stdout(Stdio::null()))?;
-    let mut esp = template.as_os_str().to_owned();
-    esp.push(format!("@@{ESP_OFFSET_MIB}M"));
-    run(Command::new("mmd")
-        .arg("-i")
-        .arg(&esp)
-        .args(["::/EFI", "::/EFI/BOOT"]))?;
-    run(Command::new("mcopy")
-        .arg("-i")
-        .arg(&esp)
-        .arg(root.join("usr/lib/systemd/boot/efi/systemd-bootx64.efi"))
-        .arg("::/EFI/BOOT/BOOTX64.EFI"))?;
-    file.set_len(size_gib << 30)?;
-
-    let mut sfdisk = Command::new("sfdisk")
-        .arg("--quiet")
-        .arg(template)
-        .stdin(Stdio::piped())
-        .spawn()
-        .context("running sfdisk")?;
-    write!(
-        sfdisk.stdin.take().context("sfdisk has no input")?,
-        "label: gpt\n\
-         start={ESP_OFFSET_MIB}MiB, size={ESP_SIZE_MIB}MiB, type=uefi\n\
-         start={root_offset_mib}MiB, type=linux\n"
+/// Fill the EFI system partition's directory with the live root's systemd-boot,
+/// its kernel and initramfs, and the entry that boots them.
+fn write_esp(esp: &Path, root: &Path, title: &str, options: &str) -> Result<()> {
+    let kernel = live_kernel(root)?;
+    for dir in ["EFI/BOOT", "live", "loader/entries"] {
+        fs::create_dir_all(esp.join(dir))?;
+    }
+    for (from, to) in [
+        (
+            root.join("usr/lib/systemd/boot/efi/systemd-bootx64.efi"),
+            "EFI/BOOT/BOOTX64.EFI",
+        ),
+        (kernel.join("vmlinuz"), "live/vmlinuz"),
+        (kernel.join("initrd"), "live/initrd"),
+    ] {
+        fs::copy(&from, esp.join(to)).with_context(|| format!("copying {}", from.display()))?;
+    }
+    fs::write(
+        esp.join("loader/entries/live.conf"),
+        format!("title {title}\nlinux /live/vmlinuz\ninitrd /live/initrd\noptions {options}\n"),
     )?;
-    let status = sfdisk.wait()?;
-    ensure!(status.success(), "sfdisk failed ({status})");
-    let output = Command::new("sfdisk")
-        .arg("--part-uuid")
-        .arg(template)
-        .arg("2")
-        .output()
-        .context("running sfdisk")?;
-    ensure!(output.status.success(), "sfdisk failed ({})", output.status);
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    Ok(())
 }
 
-/// Make the disk's ESP bootable from a CD. The definitions match the existing
-/// partitions, so `systemd-repart` changes nothing else.
-fn add_boot_catalog(disk: &Path, work: &Path, label: &str) -> Result<()> {
+/// The module directory of the live root's only kernel.
+fn live_kernel(root: &Path) -> Result<PathBuf> {
+    let modules = root.join("usr/lib/modules");
+    let mut kernels = Vec::new();
+    for entry in fs::read_dir(&modules).context("the packages have no kernel")? {
+        let dir = entry?.path();
+        if dir.join("vmlinuz").exists() {
+            kernels.push(dir);
+        }
+    }
+    ensure!(
+        kernels.len() == 1,
+        "the live system needs one kernel, but the packages have {}",
+        kernels.len()
+    );
+    Ok(kernels.remove(0))
+}
+
+/// Write the disk from the `esp` and `root` directories in `work`. Each partition
+/// is as large as its files need.
+fn write_disk(disk: &Path, work: &Path, label: &str, root_partuuid: &str) -> Result<()> {
     let definitions = work.join("definitions");
     fs::create_dir(&definitions)?;
-    fs::write(definitions.join("10-esp.conf"), "[Partition]\nType=esp\n")?;
+    fs::write(
+        definitions.join("10-esp.conf"),
+        "[Partition]\nType=esp\nFormat=vfat\nCopyFiles=/esp:/\nMinimize=guess\n",
+    )?;
     fs::write(
         definitions.join("20-root.conf"),
-        "[Partition]\nType=linux-generic\n",
+        format!(
+            "[Partition]\nType=linux-generic\nUUID={root_partuuid}\nFormat=erofs\n\
+             Compression=zstd\nCompressionLevel=6\nCopyFiles=/root:/\nMinimize=best\n"
+        ),
     )?;
     run(Command::new("systemd-repart")
-        .args(["--dry-run=no", "--empty=allow", "--el-torito=yes"])
+        .args(["--dry-run=no", "--empty=create", "--size=auto"])
+        .args(["--offline=yes", "--el-torito=yes"])
         .arg(format!("--el-torito-volume={label}"))
         .arg(format!("--definitions={}", definitions.display()))
+        .arg(format!("--copy-source={}", work.display()))
         .arg(disk)
+        .env("SYSTEMD_REPART_MKFS_OPTIONS_EROFS", EROFS_OPTIONS)
+        .env("TMPDIR", work)
         .stdout(Stdio::null()))
 }
 

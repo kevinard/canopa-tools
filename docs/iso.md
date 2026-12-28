@@ -9,31 +9,31 @@ install the same packages without a network.
 ```sh
 canopa-tools iso --output canopa.iso --label CANOPA --files live \
     --facet debug.symbols=false --facet devel=false \
+    --live system/canopa-install \
     system/canopa-server system/canopa-hw-generic
 ```
 
 The packages come from the published repository and its upstreams, as in
-[`build`](repositories.md#build-and-publish). They must include a kernel with an
-initramfs, and systemd-boot. To boot from a CD, the initramfs also needs
-`systemd-dissect`, `systemd-loop@.service`, and the `loop` and `sr_mod` modules:
-a CD has 2048-byte sectors, so systemd reads the disk through a loop device.
+[`build`](repositories.md#build-and-publish). They must include one kernel with
+an initramfs, and systemd-boot. The initramfs needs the `erofs` and `overlay`
+modules. To boot from a CD, it also needs `systemd-dissect`,
+`systemd-loop@.service`, and the `loop` and `sr_mod` modules: a CD has 2048-byte
+sectors, so systemd reads the disk through a loop device.
 
 You need systemd 261 or newer for `systemd-repart --el-torito`, plus
-`btrfs-progs`, `dosfstools`, `mtools`, and subordinate user IDs for your account.
+`erofs-utils`, `dosfstools`, `mtools`, and subordinate user IDs for your account.
 Root is not needed.
 
 | Option | Meaning |
 | --- | --- |
-| `--files DIR` | Copy the contents of DIR onto the live root, owned by root. Use it for an installer or for live settings. They are not part of the bundle |
+| `--live PACKAGE` | Add a package to the live system but not to the bundle, such as an installer or a rescue tool. Repeat it for more packages |
+| `--files DIR` | Copy the contents of DIR onto the live root, owned by root. Use it for live settings. They are not part of the bundle |
 | `--facet FACET=BOOL` | Leave out or add optional content, for the live system and the bundle |
 | `--options ARGS` | More kernel arguments, such as `console=ttyS0` for a serial console |
 | `--label LABEL` | Volume label of the CD, the publisher's name by default |
-| `--size GIB` | Size of the medium, 16 by default |
 
-> **Note:** The file is as large as `--size`, although most of it is empty, and
-> `cps image disk` needs more room than the files take
-> ([cps#168](https://github.com/kevinard/cps/issues/168)). Compress the file to
-> distribute it.
+The file is as large as its contents need. The live system is compressed, so
+compressing the file again saves little.
 
 ## The live system
 

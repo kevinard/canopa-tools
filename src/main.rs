@@ -209,10 +209,6 @@ enum Command {
         /// Volume label of the CD [default: the publisher's name]
         #[arg(long)]
         label: Option<String>,
-        /// Size of the medium in GiB
-        #[arg(long, value_name = "GIB", default_value_t = 16,
-              value_parser = clap::value_parser!(u64).range(1..=1024))]
-        size: u64,
         /// Copy the contents of DIR onto the live root, owned by root
         #[arg(long, value_name = "DIR")]
         files: Option<PathBuf>,
@@ -230,6 +226,9 @@ enum Command {
         /// Set once the command runs in its own namespaces
         #[arg(long, hide = true)]
         in_namespace: bool,
+        /// Add a package to the live system but not to its offline bundle (repeatable)
+        #[arg(long = "live", value_name = "PACKAGE")]
+        live_packages: Vec<String>,
         /// Packages of the live system and of its offline bundle
         #[arg(required = true, value_name = "PACKAGE")]
         packages: Vec<String>,
@@ -403,11 +402,11 @@ fn run(command: Command) -> Result<ExitCode> {
             tree,
             output,
             label,
-            size,
             files,
             facets,
             options,
             in_namespace,
+            live_packages,
             packages,
         } => {
             if !in_namespace {
@@ -419,11 +418,11 @@ fn run(command: Command) -> Result<ExitCode> {
                 &IsoOptions {
                     output,
                     label,
-                    size_gib: size,
                     files,
                     facets: facets.into_iter().collect(),
                     kernel_options: options,
                     packages,
+                    live_packages,
                 },
             )?;
         }
