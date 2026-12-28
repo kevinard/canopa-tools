@@ -45,4 +45,5 @@ done
 ```
 
 The scripts in `tests/` run real sandboxed builds as an ordinary user. They
-need the tools in [CPS's CI image](https://github.com/kevinard/cps/blob/main/ci/Dockerfile).
+need the tools in [CPS's CI image](https://github.com/kevinard/cps/blob/main/ci/Dockerfile),
+`erofs-utils`, and `rsync`.
