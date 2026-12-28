@@ -111,7 +111,7 @@ upload() {
     mkdir "inbox/$1"
     cp -r "builder/.cache/try/${2/\//-}/bundle" "inbox/$1/bundle"
     cp -r builder/.cache/sources "inbox/$1/sources"
-    printf '{"commit": "%s", "recipe": "%s"}\n' "$commit" "$2" > "inbox/$1/submission.json"
+    printf '{"commit": "%s", "recipe": "%s"}\n' "$commit" "$2" > "inbox/$1.json"
 }
 # rejected ID REASON: receive the upload, which must change nothing.
 rejected() {
@@ -120,7 +120,7 @@ rejected() {
     receive > out 2> err || fail "receive failed for $1: $(cat err)"
     grep -q "^rejected $1: .*$2" out || fail "expected $1 to be rejected for '$2', got: $(cat out)"
     grep -q '"status":"rejected"' "$results/$1.json"
-    [[ ! -e inbox/$1 ]] || fail "$1 is still in the inbox"
+    [[ ! -e inbox/$1 && ! -e inbox/$1.json ]] || fail "$1 is still in the inbox"
     [[ $(cat "$repo/current") == "$before" ]] || fail "$1 changed the catalog"
     [[ $(sha256sum "$repo/publish-policy.kdl") == "$policy" ]] || fail "$1 changed the policy"
 }
@@ -134,10 +134,10 @@ cp builder/.cache/keys/builder-public.der "$repo/"
 
 echo '== an incomplete upload waits, a complete one is published'
 upload first lib/greeting
-mv inbox/first/submission.json submission.json
+mv inbox/first.json .
 receive > out
 [[ ! -s out && -d inbox/first ]]
-mv submission.json inbox/first/
+mv first.json inbox/
 receive > out
 grep -q '^published lib/greeting (first): catalog ' out
 grep -q "\"status\":\"published\".*\"catalog\":\"$(cat "$repo/current")\"" "$results/first.json"
@@ -173,7 +173,7 @@ rejected unmerged 'is not in refs/remotes/origin/main'
 upload option apps/hello --output=/tmp/x
 rejected option 'full commit ID'
 upload outside apps/hello
-sed -i 's#apps/hello#../apps/hello#' inbox/outside/submission.json
+sed -i 's#apps/hello#../apps/hello#' inbox/outside.json
 rejected outside 'invalid relative path'
 
 echo '== once merged, it is accepted, but not with other files or another key'
@@ -187,6 +187,11 @@ rejected link 'opening .*/proto/key'
 upload pipe apps/hello
 mkfifo inbox/pipe/bundle/pipe
 rejected pipe 'is not a regular file'
+upload elsewhere apps/hello
+mv inbox/elsewhere outside
+ln -s "$work/outside" inbox/elsewhere
+rejected elsewhere 'the upload has no directory'
+[[ -d outside/bundle ]]
 # The builder's own signature does not help it claim a toolchain it did not use.
 upload toolchain apps/hello
 (

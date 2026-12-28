@@ -6,7 +6,7 @@
 //! ```text
 //! INBOX/ID/bundle/            the output of `cps build --key`
 //! INBOX/ID/sources/           a source cache with the sources the repository lacks
-//! INBOX/ID/submission.json    {"commit": "...", "recipe": "CATEGORY/NAME"}, uploaded last
+//! INBOX/ID.json               {"commit": "...", "recipe": "CATEGORY/NAME"}, uploaded last
 //! ```
 //!
 //! A bundle is published when its recipe is the one in a commit of the
@@ -42,7 +42,6 @@ use crate::{
     },
 };
 
-const SUBMISSION: &str = "submission.json";
 const SUBMISSION_LIMIT: u64 = 4096;
 
 /// What a builder says about its upload.
@@ -93,13 +92,19 @@ pub(crate) fn receive(ctx: &TreeContext, inbox: &Path, branch: Option<&str>) -> 
         git_stdout(&ctx.root, &["fetch", "--quiet", "origin"])?;
         for id in ready {
             let upload = inbox.join(&id);
+            let marker = inbox.join(format!("{id}.json"));
             let result = ctx.state_dir.join("results").join(format!("{id}.json"));
             // A result without a removal is what an interrupted run leaves.
             if !result.is_file() {
-                let outcome = accept(ctx, &upload, &format!("refs/remotes/origin/{branch}"))
-                    .unwrap_or_else(|error| Outcome::Rejected {
-                        reason: format!("{error:#}"),
-                    });
+                let outcome = accept(
+                    ctx,
+                    &upload,
+                    &marker,
+                    &format!("refs/remotes/origin/{branch}"),
+                )
+                .unwrap_or_else(|error| Outcome::Rejected {
+                    reason: format!("{error:#}"),
+                });
                 match &outcome {
                     Outcome::Published { recipe, catalog } => {
                         println!("published {recipe} ({id}): catalog {catalog}");
@@ -109,21 +114,25 @@ pub(crate) fn receive(ctx: &TreeContext, inbox: &Path, branch: Option<&str>) -> 
                 write_file_atomic(&result, &serde_json::to_vec(&outcome)?)?;
                 fs::set_permissions(&result, fs::Permissions::from_mode(0o644))?;
             }
-            fs::remove_dir_all(&upload)
-                .with_context(|| format!("removing {}", upload.display()))?;
+            if upload.symlink_metadata().is_ok() {
+                fs::remove_dir_all(&upload)
+                    .with_context(|| format!("removing {}", upload.display()))?;
+            }
+            fs::remove_file(&marker).with_context(|| format!("removing {}", marker.display()))?;
         }
     }
 }
 
-/// The names of the uploads whose `submission.json` has arrived.
+/// The names of the uploads whose `ID.json` has arrived.
 fn ready_submissions(inbox: &Path) -> Result<Vec<String>> {
     let mut ready = Vec::new();
     for entry in fs::read_dir(inbox).with_context(|| format!("reading {}", inbox.display()))? {
         let entry = entry?;
-        if entry.file_type()?.is_dir()
+        // rsync writes a hidden temporary file first.
+        if entry.file_type()?.is_file()
             && let Some(id) = entry.file_name().to_str()
+            && let Some(id) = id.strip_suffix(".json")
             && !id.starts_with('.')
-            && entry.path().join(SUBMISSION).is_file()
         {
             ready.push(id.to_owned());
         }
@@ -133,19 +142,25 @@ fn ready_submissions(inbox: &Path) -> Result<Vec<String>> {
 }
 
 /// Check one upload against the recipe in Git and publish it.
-fn accept(ctx: &TreeContext, upload: &Path, approved: &str) -> Result<Outcome> {
+fn accept(ctx: &TreeContext, upload: &Path, submission: &Path, approved: &str) -> Result<Outcome> {
     fs::create_dir_all(ctx.work_dir())?;
     let work = tempfile::Builder::new()
         .prefix("receive-")
         .tempdir_in(ctx.work_dir())?;
     // The builder can still write to its upload, so check and publish a copy.
     let received = work.path().join("received");
+    ensure!(
+        upload
+            .symlink_metadata()
+            .is_ok_and(|upload| upload.is_dir()),
+        "the upload has no directory"
+    );
     copy_upload(upload, &received)?;
     let bundle = received.join("bundle");
     let sources = received.join("sources");
     fs::create_dir_all(&sources)?;
 
-    let submission = read_submission(&received.join(SUBMISSION))?;
+    let submission = read_submission(submission)?;
     let Submission { commit, recipe } = &submission;
     ensure!(
         git_output(
@@ -216,17 +231,34 @@ fn accept(ctx: &TreeContext, upload: &Path, approved: &str) -> Result<Outcome> {
 
 fn read_submission(path: &Path) -> Result<Submission> {
     let mut bytes = Vec::new();
-    File::open(path)?
+    open_upload(path)?
         .take(SUBMISSION_LIMIT)
         .read_to_end(&mut bytes)?;
     let submission: Submission =
-        serde_json::from_slice(&bytes).with_context(|| format!("reading {SUBMISSION}"))?;
+        serde_json::from_slice(&bytes).context("reading the submission")?;
     ensure!(
         submission.commit.len() >= 40 && submission.commit.bytes().all(|b| b.is_ascii_hexdigit()),
         "commit must be a full commit ID"
     );
     validate_path(&submission.recipe)?;
     Ok(submission)
+}
+
+/// Open a regular file that the builder can still replace.
+fn open_upload(path: &Path) -> Result<File> {
+    // Without NONBLOCK, opening a FIFO would wait for a writer.
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = File::options()
+        .read(true)
+        .custom_flags(flags.bits().cast_signed())
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "{} is not a regular file",
+        path.display()
+    );
+    Ok(file)
 }
 
 /// Copy the regular files and directories of `from` to the new directory `to`,
@@ -240,19 +272,7 @@ fn copy_upload(from: &Path, to: &Path) -> Result<()> {
             copy_upload(&from, &to)?;
             continue;
         }
-        // Without NONBLOCK, opening a FIFO would wait for a writer.
-        let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
-        let mut file = File::options()
-            .read(true)
-            .custom_flags(flags.bits().cast_signed())
-            .open(&from)
-            .with_context(|| format!("opening {}", from.display()))?;
-        ensure!(
-            file.metadata()?.is_file(),
-            "{} is not a regular file",
-            from.display()
-        );
-        io::copy(&mut file, &mut File::create_new(&to)?)?;
+        io::copy(&mut open_upload(&from)?, &mut File::create_new(&to)?)?;
     }
     Ok(())
 }

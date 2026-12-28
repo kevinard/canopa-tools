@@ -31,14 +31,14 @@ It handles every complete upload and exits, so run it again when more arrive.
 ## Upload a bundle
 
 The builder needs a current copy of the publishing repository and its trust
-root, laid out as `build` leaves them. It uploads each bundle to a new directory
-of the inbox, whose name it must never reuse:
+root, laid out as `build` leaves them. It uploads each bundle under a new name `ID`
+in the inbox, which it must never reuse:
 
 | Path | Contents |
 | --- | --- |
 | `ID/bundle/` | The bundle, `.cache/try/CATEGORY-NAME/bundle` |
 | `ID/sources/` | The recipe's sources, as in `.cache/sources`; those already in the repository can be left out |
-| `ID/submission.json` | The full commit ID and the recipe, uploaded last |
+| `ID.json` | The full commit ID and the recipe, uploaded last |
 
 ```json
 {"commit": "0ad0c5a1f3b2...", "recipe": "apps/hello"}
