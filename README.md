@@ -13,6 +13,7 @@ canopa-tools check-updates          # look for new upstream releases
 
 - [Recipe repositories](docs/repositories.md): `repo.kdl`, building, release tracks, and upstream checks.
 - [Publish your own packages](docs/publishing.md): a template that builds, signs, and uploads to static hosting.
+- [Installation media](docs/iso.md): an ISO that boots from a USB stick or a CD and installs offline.
 - [Build on another machine](docs/remote-builds.md): publish what a separate builder uploads, without giving it a signing key.
 - [Releases](docs/releases.md): rehearse, promote, and roll out a distribution release from separate hosts.
 - [Kernel livepatches](docs/livepatches.md): build and sign a livepatch package.
@@ -38,7 +39,7 @@ commands do.
 export CPS_BIN=/path/to/cps
 cargo test
 cargo build
-for test in tree receive livepatch-build release-ci release-notes deploy-mirror publisher-template; do
+for test in tree receive iso livepatch-build release-ci release-notes deploy-mirror publisher-template; do
     bash tests/$test.sh
 done
 ```
