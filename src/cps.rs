@@ -242,8 +242,9 @@ pub(crate) struct Publication<'a> {
     pub(crate) bundle: &'a Path,
 }
 
+/// Publish a bundle. A failure carries what `cps` reported.
 pub(crate) fn publish_bundle(publication: &Publication<'_>) -> Result<()> {
-    run(command()?
+    let output = command()?
         .args(["publish", "bundle", "--repo"])
         .arg(publication.repo)
         .arg("--key")
@@ -253,8 +254,14 @@ pub(crate) fn publish_bundle(publication: &Publication<'_>) -> Result<()> {
         .args(["--recipe-sha256", publication.recipe_sha256])
         .arg("--source-cache")
         .arg(publication.source_cache)
-        .arg(publication.bundle))
-    .map(drop)
+        .arg(publication.bundle)
+        .stdin(Stdio::null())
+        .output()
+        .context("running cps")?;
+    let messages = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{}", messages.trim());
+    eprint!("{messages}");
+    Ok(())
 }
 
 /// Start a release track in the new repository `to` from a catalog of `from`.
