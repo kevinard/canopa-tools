@@ -1,4 +1,5 @@
-//! Publish bundles that another machine built (`canopa-tools receive`).
+//! Publish bundles that another machine built (`canopa-tools receive`); see
+//! `remote` for that machine's side.
 //!
 //! The builder runs recipes, so it holds no catalog key, and nothing it sends
 //! is trusted. It uploads each submission to its own directory of an inbox:
@@ -45,30 +46,46 @@ use crate::{
 const SUBMISSION_LIMIT: u64 = 4096;
 
 /// What a builder says about its upload.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Submission {
+pub(crate) struct Submission {
     /// The commit whose recipe was built.
-    commit: String,
+    pub(crate) commit: String,
     /// The recipe, as `CATEGORY/NAME`.
-    recipe: String,
+    pub(crate) recipe: String,
 }
 
 /// The outcome of a submission, which the builder reads.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
-enum Outcome {
+pub(crate) enum Outcome {
     Published { recipe: String, catalog: String },
     Rejected { reason: String },
 }
 
+/// The branch whose recipes may be published: `main` of the checkout's
+/// `origin`, or the release branch of its track.
+pub(crate) fn approved_ref(ctx: &TreeContext) -> String {
+    match &ctx.track {
+        Some(track) => format!("refs/remotes/origin/release/{track}"),
+        None => "refs/remotes/origin/main".to_owned(),
+    }
+}
+
+pub(crate) fn fetch_approved(ctx: &TreeContext) -> Result<()> {
+    git_stdout(&ctx.root, &["fetch", "--quiet", "origin"]).map(drop)
+}
+
+pub(crate) fn is_approved(ctx: &TreeContext, commit: &str, approved: &str) -> Result<bool> {
+    let args = ["merge-base", "--is-ancestor", commit, approved];
+    Ok(git_output(&ctx.root, &args)?.status.success())
+}
+
 /// Publish or reject every complete submission in `inbox`, and remove it.
-/// Recipes must come from `branch` of the checkout's `origin`: `main`, or the
-/// release branch of the checkout's track, by default.
 ///
 /// When the approved branch cannot be fetched, submissions stay in the inbox
 /// for the next run.
-pub(crate) fn receive(ctx: &TreeContext, inbox: &Path, branch: Option<&str>) -> Result<()> {
+pub(crate) fn receive(ctx: &TreeContext, inbox: &Path) -> Result<()> {
     let repo = ctx.repo_dir();
     ensure!(
         repo.join("trust").is_dir() && repo.join("builder-public.der").is_file(),
@@ -76,11 +93,6 @@ pub(crate) fn receive(ctx: &TreeContext, inbox: &Path, branch: Option<&str>) -> 
         repo.display()
     );
     ensure_policy(&repo.join("publish-policy.kdl"), &ctx.config.publisher)?;
-    let branch = match (branch, &ctx.track) {
-        (Some(branch), _) => branch.to_owned(),
-        (None, Some(track)) => format!("release/{track}"),
-        (None, None) => "main".to_owned(),
-    };
 
     let _lock = acquire_lock(&ctx.publish_lock_path(), true)?;
     loop {
@@ -89,22 +101,17 @@ pub(crate) fn receive(ctx: &TreeContext, inbox: &Path, branch: Option<&str>) -> 
             return Ok(());
         }
         // A listed submission names a commit that was pushed before this fetch.
-        git_stdout(&ctx.root, &["fetch", "--quiet", "origin"])?;
+        fetch_approved(ctx)?;
         for id in ready {
             let upload = inbox.join(&id);
             let marker = inbox.join(format!("{id}.json"));
             let result = ctx.state_dir.join("results").join(format!("{id}.json"));
             // A result without a removal is what an interrupted run leaves.
             if !result.is_file() {
-                let outcome = accept(
-                    ctx,
-                    &upload,
-                    &marker,
-                    &format!("refs/remotes/origin/{branch}"),
-                )
-                .unwrap_or_else(|error| Outcome::Rejected {
-                    reason: format!("{error:#}"),
-                });
+                let outcome =
+                    accept(ctx, &upload, &marker).unwrap_or_else(|error| Outcome::Rejected {
+                        reason: format!("{error:#}"),
+                    });
                 match &outcome {
                     Outcome::Published { recipe, catalog } => {
                         println!("published {recipe} ({id}): catalog {catalog}");
@@ -142,7 +149,7 @@ fn ready_submissions(inbox: &Path) -> Result<Vec<String>> {
 }
 
 /// Check one upload against the recipe in Git and publish it.
-fn accept(ctx: &TreeContext, upload: &Path, submission: &Path, approved: &str) -> Result<Outcome> {
+fn accept(ctx: &TreeContext, upload: &Path, submission: &Path) -> Result<Outcome> {
     fs::create_dir_all(ctx.work_dir())?;
     let work = tempfile::Builder::new()
         .prefix("receive-")
@@ -162,13 +169,9 @@ fn accept(ctx: &TreeContext, upload: &Path, submission: &Path, approved: &str) -
 
     let submission = read_submission(submission)?;
     let Submission { commit, recipe } = &submission;
+    let approved = approved_ref(ctx);
     ensure!(
-        git_output(
-            &ctx.root,
-            &["merge-base", "--is-ancestor", commit, approved]
-        )?
-        .status
-        .success(),
+        is_approved(ctx, commit, &approved)?,
         "commit {commit} is not in {approved}"
     );
     let tree = work.path().join("tree");
@@ -180,22 +183,10 @@ fn accept(ctx: &TreeContext, upload: &Path, submission: &Path, approved: &str) -
         config.publisher
     );
 
-    // The builder pins the catalogs it built against and adds the worker's
-    // environment. Doing both to the reviewed recipe must give its recipe.
     let built = bundle.join("build.kdl");
-    let publishers = claimed_publishers(
-        ctx,
-        &fs::read_to_string(&built).context("reading the bundle's recipe")?,
-    )?;
-    pin_toolchain(&reviewed, &publishers)?;
-    let expected = with_environment(
-        &fs::read_to_string(&reviewed)?,
-        config.worker_environment.as_deref(),
-    )?;
-    ensure!(
-        fs::read(&built)? == expected.as_bytes(),
-        "the bundle's recipe is not {recipe} of commit {commit}"
-    );
+    let environment = config.worker_environment.as_deref();
+    let publishers = match_recipe(ctx, &reviewed, &built, environment)?
+        .with_context(|| format!("the bundle's recipe is not {recipe} of commit {commit}"))?;
     let packages = bundle_packages(&bundle, &config.forbid_prefixes)?;
     if ctx.track.is_some() {
         let problems = check_newest_first(&reviewed, &collect_newer_track_repos(ctx)?)?;
@@ -311,6 +302,23 @@ fn extract_recipe(
     let path = dest.join(dir).join("build.kdl");
     ensure!(path.is_file(), "no recipe {recipe} in commit {commit}");
     Ok(path)
+}
+
+/// The publishers that the recipe `built` pins, if it is `reviewed` apart from
+/// what a build adds: the catalogs it is built against and the worker's
+/// environment. Doing both to `reviewed`, which this changes, must give the
+/// very bytes of `built`.
+pub(crate) fn match_recipe(
+    ctx: &TreeContext,
+    reviewed: &Path,
+    built: &Path,
+    environment: Option<&str>,
+) -> Result<Option<Vec<ActivePublisher>>> {
+    let built = fs::read_to_string(built).context("reading the bundle's recipe")?;
+    let publishers = claimed_publishers(ctx, &built)?;
+    pin_toolchain(reviewed, &publishers)?;
+    let expected = with_environment(&fs::read_to_string(reviewed)?, environment)?;
+    Ok((built == expected).then_some(publishers))
 }
 
 /// The publishers that a built recipe may pin, in the order `build` pins them,

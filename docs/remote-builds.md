@@ -2,60 +2,73 @@
 
 [canopa-tools](../README.md)
 
-`canopa-tools build` builds and signs on one machine. For official releases you
-can split the two: recipes run code, so the builder holds no catalog key, and a
-publishing machine checks what the builder uploads before signing it.
+`canopa-tools build` normally builds and signs on one machine. Recipes run code,
+so for official releases you can split the two: a builder that holds no catalog
+key uploads what it built, and a publishing machine checks and signs it. Local
+builds keep working as before, for development and tests.
 
-`canopa-tools receive` is the publishing side. `build` cannot upload yet, so a
-builder makes each bundle with `canopa-tools try` and uploads it as described
-below.
+Both machines need `rsync`.
 
 ## Set up the publishing machine
 
-1. Clone the recipe repository. `receive` only accepts recipes that are in
-   `main` of its `origin`, or in `release/NAME` on a checkout of a release track.
+1. Clone the recipe repository. Only recipes in `main` of its `origin` can be
+   published, or in `release/NAME` on a checkout of a release track.
 2. Put the publishing repository in `.cache/rolling/repo` of the checkout, and
    that of every upstream in its own cache directory. `--cache` and
    `--upstream` change these places.
-3. Copy the builder's public key, `.cache/keys/builder-public.der` on the
-   builder, to `builder-public.der` in the publishing repository.
-4. Create an inbox that the builder can write to. Run `receive` as a user that
-   can delete from it, and keep the catalog key out of the builder's reach.
+3. Copy the builder's public key to `builder-public.der` in the publishing
+   repository. The builder creates it as `keys/builder-public.der` in its cache
+   the first time it runs, and then stops because the key is not accepted yet.
+4. Create the inbox. The builder logs in as its owner, and the user who runs
+   `receive` shares its group: `chmod 2770` keeps that group on every upload.
+   Keep the catalog key out of the inbox owner's reach.
 
 ```sh
 canopa-tools receive --key command:/etc/cps/signers/catalog.signer.kdl /srv/canopa/inbox
 ```
 
 It handles every complete upload and exits, so run it again when more arrive.
+A path unit of systemd can do that with
+`PathExistsGlob=/srv/canopa/inbox/*.json`.
 
-## Upload a bundle
+Give the builder two SSH keys, limited to rsync in one direction each by
+`rrsync`, which comes with rsync and needs Python:
 
-The builder needs a current copy of the publishing repository and its trust
-root, laid out as `build` leaves them. It uploads each bundle under a new name `ID`
-in the inbox, which it must never reuse:
-
-| Path | Contents |
-| --- | --- |
-| `ID/bundle/` | The bundle, `.cache/try/CATEGORY-NAME/bundle` |
-| `ID/sources/` | The recipe's sources, as in `.cache/sources`; those already in the repository can be left out |
-| `ID.json` | The full commit ID and the recipe, uploaded last |
-
-```json
-{"commit": "0ad0c5a1f3b2...", "recipe": "apps/hello"}
+```text
+restrict,command="rrsync -wo /srv/canopa/inbox" ssh-ed25519 AAAA... inbox
+restrict,command="rrsync -ro /srv/canopa/checkout/.cache/rolling" ssh-ed25519 AAAA... published
 ```
 
-The outcome appears in `.cache/rolling/results/ID.json`, as
-`{"status":"published","recipe":"apps/hello","catalog":"..."}` or
-`{"status":"rejected","reason":"..."}`. Copy the repository again before
-building a package that depends on a published one.
+Repository files are readable only by the user who runs `receive`. For the
+second key, either log in as that user, or show the directory to the builder's
+user through a read-only bind mount with `X-mount.idmap`.
+
+## Build
+
+Give each key a `Host` in the builder's `~/.ssh/config`, here `canopa-inbox` and
+`canopa-published`. Then build from a clean checkout of a commit that is merged:
+
+```sh
+canopa-tools build --cache ~/canopa-official --inbox canopa-inbox: --published canopa-published:
+```
+
+The builder copies the publishing repository into its cache, which can take a
+while the first time. It uploads each package, waits for the result, and updates
+its copy before building what depends on that package. A remote build needs a
+cache of its own, but can share downloads with a local one through
+`CPS_DISTFILES`.
+
+If the connection or the publishing machine fails, run the same command again.
+Packages that were built but not published are submitted again without a rebuild.
 
 ## What is checked
 
-The bundle's recipe must be the one in Git, apart from the catalogs it was built
-against and the worker environment from `repo.kdl`. Those catalogs must be the
+The recipe must be the one in Git, apart from the catalogs it was built against
+and the worker environment from `repo.kdl`. Those catalogs must be the
 publishing machine's own, and it works out the toolchain again from them.
 The builder's signature, the digest of every file, and the paths that `repo.kdl`
-forbids are checked too. A rejected upload leaves the repository unchanged.
+forbids are checked too. A rejected upload leaves the repository unchanged, and
+the builder prints the reason.
 
 > **Warning:** A compromised builder can still put harmful files in a package
 > whose recipe is approved. Only a second, independent build reveals that.
