@@ -29,7 +29,7 @@ canopa-tools receive --key command:/etc/cps/signers/catalog.signer.kdl /srv/cano
 
 It handles every complete upload and exits, so run it again when more arrive.
 A path unit of systemd can do that with
-`PathExistsGlob=/srv/canopa/inbox/*/submission.json`.
+`PathExistsGlob=/srv/canopa/inbox/*.json`.
 
 Give the builder two SSH keys, limited to rsync in one direction each by
 `rrsync`, which comes with rsync and needs Python:
@@ -38,6 +38,10 @@ Give the builder two SSH keys, limited to rsync in one direction each by
 restrict,command="rrsync -wo /srv/canopa/inbox" ssh-ed25519 AAAA... inbox
 restrict,command="rrsync -ro /srv/canopa/checkout/.cache/rolling" ssh-ed25519 AAAA... published
 ```
+
+Repository files are readable only by the user who runs `receive`. For the
+second key, either log in as that user, or show the directory to the builder's
+user through a read-only bind mount with `X-mount.idmap`.
 
 ## Build
 

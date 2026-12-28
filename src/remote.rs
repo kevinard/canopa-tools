@@ -24,7 +24,7 @@ use crate::{
     cps,
     kdl::document,
     lint::git_is_clean,
-    receive::{Outcome, SUBMISSION, Submission, approved_ref, fetch_approved, is_approved},
+    receive::{Outcome, Submission, approved_ref, fetch_approved, is_approved},
     tree::{
         TreeContext, acquire_lock, git_stdout, hardlink_dir_all, newest_trust_root,
         published_packages, sha256_file,
@@ -156,7 +156,7 @@ impl Remote {
         fs::create_dir(&upload)?;
         hardlink_dir_all(bundle, &upload.join("bundle"))?;
         self.add_sources(ctx, &bundle.join("build.kdl"), &upload.join("sources"))?;
-        let submission = stage.path().join(SUBMISSION);
+        let submission = stage.path().join(format!("{id}.json"));
         fs::write(
             &submission,
             serde_json::to_vec(&Submission {
@@ -171,7 +171,14 @@ impl Remote {
         let send = ["-rpz", "--chmod=D2770,F660"];
         rsync(send, &[&slash(&upload), &destination], None)?;
         // Its arrival makes the submission complete.
-        rsync(send, &[&submission.to_string_lossy(), &destination], None)?;
+        rsync(
+            send,
+            &[
+                &submission.to_string_lossy(),
+                &join(&self.options.inbox, ""),
+            ],
+            None,
+        )?;
 
         match self.result(id, stage.path())? {
             Outcome::Rejected { reason } => {
