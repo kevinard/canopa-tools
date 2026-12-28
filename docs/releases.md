@@ -16,6 +16,7 @@ digests, widens rollouts, and deploys to the mirror.
 - [Rehearsal cases](#rehearsal-cases)
 - [Widen a phased rollout](#widen-a-phased-rollout)
 - [Deploy and refresh the mirror](#deploy-and-refresh-the-mirror)
+- [Upload to static hosting](#upload-to-static-hosting)
 - [Rotate keys in a release process](#rotate-keys-in-a-release-process)
 - [Publish signed release notes](#publish-signed-release-notes)
 
@@ -151,9 +152,36 @@ Schedule `bash scripts/release.sh refresh-mirror` daily on the signing host (req
 `CPS_MIRROR_DIR`, `jq`, `stat`, `timeout`). It exits without writing if more
 than 48 hours remain on an unchanged origin timestamp; otherwise it invokes the
 adapter with `refresh`, running `cps repo refresh` without touching `targets` or
-catalog keys. As defense in depth, `scripts/release.sh` strips
+catalog keys. It keeps serving the deployed catalog, even if the repository has
+published newer ones since. As defense in depth, `scripts/release.sh` strips
 `CPS_RELEASE_SIGNING_KEY` from the adapter's environment on every deployment and
 refresh.
+
+## Upload to static hosting
+
+The signing host does not have to serve the mirror. Set `CPS_MIRROR_UPLOAD` to a
+command that copies the directory `{}` to an object storage bucket or a web
+server, and the bundled adapter runs it after every deployment and refresh:
+
+```sh
+export CPS_MIRROR_UPLOAD='rclone copy --update --use-server-modtime {} remote:bucket'
+```
+
+The command runs four times, so that clients never see metadata before the files
+it names. It must replace changed files and never delete others. The two options
+let rclone skip unchanged files without a request for each one. Do not use
+`--size-only`: a new timestamp can have the size of the old one.
+
+With an upload, `refresh-mirror` always refreshes and uploads, so run it once a
+day. If an upload fails, the hosting keeps the previous release, and the next
+`refresh-mirror` completes the new one.
+
+The hosting must:
+
+- answer 404 for a missing file. Clients look for the next TUF root on every
+  sync, and a 403, which some buckets send, makes the sync fail;
+- not cache `metadata/timestamp.json`, `publisher.json`, or 404 answers. All
+  other files never change.
 
 ## Rotate keys in a release process
 

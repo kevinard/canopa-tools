@@ -231,18 +231,16 @@ cat signer-state.json > "$state"
 
 # Future dates in the origin cannot suppress repair of an unknown timestamp.
 timestamp_expires '+30 years'
-printf '%s\n' "$widened" > repo/.ci-deployed-catalog
-reject release refresh-mirror
-[[ ! -s $CPS_TEST_LOG ]]
-printf '%s\n' "$complete" > repo/.ci-deployed-catalog
-
 if CPS_TEST_FAIL_GATE=deploy release refresh-mirror; then
     echo 'A failed refresh was reported as successful' >&2
     exit 1
 fi
 [[ ! -s $CPS_TEST_LOG ]]
+# The signer's state says what was deployed, even if recording it here failed.
+printf '%s\n' "$widened" > repo/.ci-deployed-catalog
 release refresh-mirror
 [[ $(cat "$CPS_TEST_LOG") == "refresh $complete" ]]
+[[ $(cat repo/.ci-deployed-catalog) == "$complete" ]]
 : > "$CPS_TEST_LOG"
 
 timestamp_expires '+1 day'
@@ -254,5 +252,5 @@ release refresh-mirror
 rm "$timestamp"
 release refresh-mirror
 [[ $(cat "$CPS_TEST_LOG") == "refresh $complete" ]]
-[[ $(cat repo/current) == "$complete" && $(cat repo/.ci-deployed-catalog) == "$complete" ]]
+[[ $(cat repo/current) == "$complete" ]]
 echo 'Verified mirror refresh uses signer state and repairs a forged or missing timestamp'
