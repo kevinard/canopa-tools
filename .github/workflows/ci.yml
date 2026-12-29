@@ -70,7 +70,7 @@ jobs:
             cargo clippy --frozen --all-targets -- -D warnings
             cargo test --frozen
             cargo build --frozen
-            for test in tree receive iso livepatch-build release-ci release-notes deploy-mirror publisher-template; do
+            for test in tree receive iso disk livepatch-build release-ci release-notes deploy-mirror publisher-template; do
               bash "tests/$test.sh"
             done
           '

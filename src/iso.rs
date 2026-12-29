@@ -4,22 +4,21 @@
 
 use std::{
     collections::BTreeMap,
-    env,
-    ffi::OsStr,
     fs,
-    os::unix::{
-        fs::{MetadataExt, PermissionsExt},
-        process::CommandExt,
-    },
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
-use anyhow::{Context, Error, Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use crate::{
     build::{image_config, published_repositories},
     cps,
+    media::{
+        SYSTEMD_BOOT, check_not_hidden, install_packages, mount_repositories, new_output,
+        random_uuid, repart, run, step,
+    },
     tree::{ResolvedUpstream, TreeContext},
 };
 
@@ -29,10 +28,6 @@ use crate::{
 const LIVE_OPTIONS: &str = "ro systemd.volatile=overlay systemd.firstboot=no \
     systemd.mask=systemd-boot-random-seed.service \
     systemd.set_credential=agetty.autologin:root";
-
-/// Where the repositories are mounted while the packages are installed. The
-/// image records these paths instead of the build machine's.
-const REPOSITORIES: &str = "/mnt";
 
 /// Compress up to 64 KiB at a time: the default of 4 KiB is many times slower.
 const EROFS_OPTIONS: &str = "-C65536";
@@ -50,63 +45,27 @@ pub(crate) struct IsoOptions {
     pub(crate) live_packages: Vec<String>,
 }
 
-/// Run this command again as root of its own user and mount namespaces, or
-/// only a mount namespace for real root. Returns only if that fails.
-pub(crate) fn enter_namespace() -> Error {
-    let run = || -> Result<Error> {
-        let mut args = env::args_os().skip(1);
-        let mut unshare = Command::new("unshare");
-        unshare.arg("--mount");
-        if fs::metadata("/proc/self")?.uid() != 0 {
-            unshare.args(["--map-root-user", "--map-auto"]);
-        }
-        unshare
-            .arg("--")
-            .arg(env::current_exe()?)
-            .args(args.next())
-            .arg("--in-namespace")
-            .args(args);
-        Ok(Error::new(unshare.exec()).context("running unshare"))
-    };
-    run().unwrap_or_else(|error| error)
-}
-
 /// Install packages into a live system and write it to a new ISO file. Its
 /// `/install` directory holds what installing the same packages offline needs:
 /// the `bundle`, the trust roots, and an `image.kdl` that names both.
 pub(crate) fn build_iso(ctx: &TreeContext, opts: &IsoOptions) -> Result<()> {
     check_tools()?;
     let publishers = published_repositories(ctx)?;
-    let output = std::path::absolute(&opts.output)?;
-    ensure!(
-        output.symlink_metadata().is_err(),
-        "{} already exists",
-        output.display()
-    );
-    let output_dir = output.parent().context("the output has no directory")?;
-    let output_dir = fs::canonicalize(output_dir)
-        .with_context(|| format!("finding {}", output_dir.display()))?;
+    let output = new_output(&opts.output)?;
     let files = opts
         .files
         .as_ref()
         .map(|dir| fs::canonicalize(dir).with_context(|| format!("finding {}", dir.display())))
         .transpose()?;
-    for path in publishers
-        .iter()
-        .flat_map(|publisher| [publisher.repo.as_path(), &publisher.trust_root])
-        .chain([output_dir.as_path(), cps::path()?])
-        .chain(files.as_deref())
-    {
-        ensure!(
-            !fs::canonicalize(path)?.starts_with(REPOSITORIES),
-            "{} is under {REPOSITORIES}, which this command mounts over",
-            path.display()
-        );
-    }
+    let output_dir = output.parent().context("the output has no directory")?;
+    check_not_hidden(
+        &publishers,
+        [output_dir].into_iter().chain(files.as_deref()),
+    )?;
 
     let work = tempfile::Builder::new()
         .prefix(".iso.")
-        .tempdir_in(&output_dir)?;
+        .tempdir_in(output_dir)?;
     let work = work.path();
     let root = work.join("root");
 
@@ -164,15 +123,14 @@ pub(crate) fn build_iso(ctx: &TreeContext, opts: &IsoOptions) -> Result<()> {
 
     step("writing the disk");
     let label = opts.label.as_deref().unwrap_or(&ctx.config.publisher);
-    let root_partuuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
-    let root_partuuid = root_partuuid.trim();
+    let root_partuuid = random_uuid()?;
     let options = format!(
         "root=PARTUUID={root_partuuid} {LIVE_OPTIONS} {}",
         opts.kernel_options
     );
     write_esp(&work.join("esp"), &root, label, options.trim_end())?;
     let disk = work.join("disk.raw");
-    write_disk(&disk, work, label, root_partuuid)?;
+    write_disk(&disk, work, label, &root_partuuid)?;
 
     fs::set_permissions(&disk, fs::Permissions::from_mode(0o644))?;
     fs::rename(&disk, &output)?;
@@ -197,39 +155,6 @@ fn check_tools() -> Result<()> {
     Ok(())
 }
 
-fn install_packages(root: &Path, packages: &[String]) -> Result<()> {
-    run(cps::command()?
-        .args(["install", "--root"])
-        .arg(root)
-        .arg("-y")
-        .args(packages))
-}
-
-/// Mount the repositories and copy their trust roots under [`REPOSITORIES`],
-/// in this process's mount namespace.
-fn mount_repositories(publishers: &[ResolvedUpstream]) -> Result<Vec<ResolvedUpstream>> {
-    let dir = Path::new(REPOSITORIES);
-    run(Command::new("mount")
-        .args(["-t", "tmpfs", "tmpfs"])
-        .arg(dir))?;
-    publishers
-        .iter()
-        .map(|publisher| {
-            let mounted = ResolvedUpstream {
-                publisher: publisher.publisher.clone(),
-                repo: dir.join(&publisher.publisher),
-                trust_root: dir.join(format!("{}.trust.json", publisher.publisher)),
-            };
-            fs::create_dir(&mounted.repo)?;
-            run(Command::new("mount")
-                .arg("--rbind")
-                .args([&publisher.repo, &mounted.repo]))?;
-            fs::copy(&publisher.trust_root, &mounted.trust_root)?;
-            Ok(mounted)
-        })
-        .collect()
-}
-
 /// Fill the EFI system partition's directory with the live root's systemd-boot,
 /// its kernel and initramfs, and the entry that boots them.
 fn write_esp(esp: &Path, root: &Path, title: &str, options: &str) -> Result<()> {
@@ -238,10 +163,7 @@ fn write_esp(esp: &Path, root: &Path, title: &str, options: &str) -> Result<()> 
         fs::create_dir_all(esp.join(dir))?;
     }
     for (from, to) in [
-        (
-            root.join("usr/lib/systemd/boot/efi/systemd-bootx64.efi"),
-            "EFI/BOOT/BOOTX64.EFI",
-        ),
+        (root.join(SYSTEMD_BOOT), "EFI/BOOT/BOOTX64.EFI"),
         (kernel.join("vmlinuz"), "live/vmlinuz"),
         (kernel.join("initrd"), "live/initrd"),
     ] {
@@ -275,45 +197,13 @@ fn live_kernel(root: &Path) -> Result<PathBuf> {
 /// Write the disk from the `esp` and `root` directories in `work`. Each partition
 /// is as large as its files need.
 fn write_disk(disk: &Path, work: &Path, label: &str, root_partuuid: &str) -> Result<()> {
-    let definitions = work.join("definitions");
-    fs::create_dir(&definitions)?;
-    fs::write(
-        definitions.join("10-esp.conf"),
-        "[Partition]\nType=esp\nFormat=vfat\nCopyFiles=/esp:/\nMinimize=guess\n",
-    )?;
-    fs::write(
-        definitions.join("20-root.conf"),
-        format!(
-            "[Partition]\nType=linux-generic\nUUID={root_partuuid}\nFormat=erofs\n\
-             Compression=zstd\nCompressionLevel=6\nCopyFiles=/root:/\nMinimize=best\n"
-        ),
-    )?;
-    run(Command::new("systemd-repart")
-        .args(["--dry-run=no", "--empty=create", "--size=auto"])
-        .args(["--offline=yes", "--el-torito=yes"])
+    let root = format!(
+        "[Partition]\nType=linux-generic\nUUID={root_partuuid}\nFormat=erofs\n\
+         Compression=zstd\nCompressionLevel=6\nCopyFiles=/root:/\nMinimize=best\n"
+    );
+    let esp = "[Partition]\nType=esp\nFormat=vfat\nCopyFiles=/esp:/\nMinimize=guess\n";
+    run(repart(work, disk, &[esp, &root])?
+        .args(["--size=auto", "--el-torito=yes"])
         .arg(format!("--el-torito-volume={label}"))
-        .arg(format!("--definitions={}", definitions.display()))
-        .arg(format!("--copy-source={}", work.display()))
-        .arg(disk)
-        .env("SYSTEMD_REPART_MKFS_OPTIONS_EROFS", EROFS_OPTIONS)
-        .env("TMPDIR", work)
-        .stdout(Stdio::null()))
-}
-
-fn step(message: &str) {
-    eprintln!("==> {message}");
-}
-
-fn run(command: &mut Command) -> Result<()> {
-    let program = Path::new(command.get_program())
-        .file_name()
-        .unwrap_or(OsStr::new("command"))
-        .to_string_lossy()
-        .into_owned();
-    let status = command
-        .stdin(Stdio::null())
-        .status()
-        .with_context(|| format!("running {program}"))?;
-    ensure!(status.success(), "{program} failed ({status})");
-    Ok(())
+        .env("SYSTEMD_REPART_MKFS_OPTIONS_EROFS", EROFS_OPTIONS))
 }
