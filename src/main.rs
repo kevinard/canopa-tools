@@ -6,9 +6,11 @@ mod build;
 mod bump;
 mod config;
 mod cps;
+mod disk;
 mod iso;
 mod kdl;
 mod lint;
+mod media;
 mod policy;
 mod receive;
 mod remote;
@@ -23,6 +25,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use build::{TreeBuildOptions, build_image, build_tree, try_build, update_pins};
 use bump::bump_recipe;
+use disk::DiskOptions;
 use iso::IsoOptions;
 use lint::{check_tree, lint_tree};
 use receive::receive;
@@ -233,6 +236,34 @@ enum Command {
         #[arg(required = true, value_name = "PACKAGE")]
         packages: Vec<String>,
     },
+    /// Write a disk image for cloud servers and virtual machines
+    Disk {
+        #[command(flatten)]
+        tree: TreeArgs,
+        /// New raw disk file to write
+        #[arg(short, long, value_name = "FILE")]
+        output: PathBuf,
+        /// Size of the disk; each copy grows to its real disk at first boot
+        #[arg(long, default_value = "8G")]
+        size: String,
+        /// Set an image-wide facet rule, such as debug.symbols=false (repeatable)
+        #[arg(long = "facet", value_name = "FACET=BOOL", value_parser = parse_facet)]
+        facets: Vec<(String, bool)>,
+        /// More kernel arguments
+        #[arg(
+            long,
+            value_name = "ARGS",
+            default_value = "",
+            allow_hyphen_values = true
+        )]
+        options: String,
+        /// Set once the command runs in its own namespaces
+        #[arg(long, hide = true)]
+        in_namespace: bool,
+        /// Packages of the system
+        #[arg(required = true, value_name = "PACKAGE")]
+        packages: Vec<String>,
+    },
     /// Check recipes for newer upstream releases using nvchecker
     CheckUpdates {
         #[command(flatten)]
@@ -410,7 +441,7 @@ fn run(command: Command) -> Result<ExitCode> {
             packages,
         } => {
             if !in_namespace {
-                return Err(iso::enter_namespace());
+                return Err(media::enter_namespace());
             }
             let ctx = tree.load(None)?;
             iso::build_iso(
@@ -423,6 +454,30 @@ fn run(command: Command) -> Result<ExitCode> {
                     kernel_options: options,
                     packages,
                     live_packages,
+                },
+            )?;
+        }
+        Command::Disk {
+            tree,
+            output,
+            size,
+            facets,
+            options,
+            in_namespace,
+            packages,
+        } => {
+            if !in_namespace {
+                return Err(media::enter_namespace());
+            }
+            let ctx = tree.load(None)?;
+            disk::build_disk(
+                &ctx,
+                &DiskOptions {
+                    output,
+                    size,
+                    facets: facets.into_iter().collect(),
+                    kernel_options: options,
+                    packages,
                 },
             )?;
         }
