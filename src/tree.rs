@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
-    io::Write,
+    io::{BufRead, BufReader, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -163,6 +163,11 @@ impl TreeContext {
 
     pub(crate) fn source_cache_dir(&self) -> PathBuf {
         self.cache.join("sources")
+    }
+
+    /// Where `cps build` keeps toolchain trees between builds.
+    pub(crate) fn toolchain_cache_dir(&self) -> PathBuf {
+        self.cache.join("toolchains")
     }
 
     pub(crate) fn publish_lock_path(&self) -> PathBuf {
@@ -423,10 +428,13 @@ pub(crate) fn published_packages(repo: &Path) -> Result<BTreeSet<(String, String
         if !path.is_file() {
             continue;
         }
-        let text = fs::read_to_string(&path)?;
-        if let Some((name, version)) = parse_manifest_header(&text) {
-            rows.insert((name, version));
+        // The header is in the first two lines of what can be megabytes.
+        let mut header = String::new();
+        let mut manifest = BufReader::new(File::open(&path)?);
+        for _ in 0..2 {
+            manifest.read_line(&mut header)?;
         }
+        rows.extend(parse_manifest_header(&header));
     }
     Ok(rows)
 }
