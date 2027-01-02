@@ -166,10 +166,10 @@ pub(crate) fn try_build(ctx: &TreeContext, target: &str) -> Result<PathBuf> {
     let scratch = ScratchGuard::new(ctx.scratch_dir.join(format!("try-{slug}")));
     let bundle_out = work.join("bundle");
     run_cps_build(
+        ctx,
         scratch.path(),
         &tc_config,
         &worker_cfg,
-        &source_cache,
         &builder_key,
         &bundle_out,
         &staged_recipe,
@@ -256,11 +256,23 @@ pub(crate) fn build_tree(ctx: &TreeContext, opts: &TreeBuildOptions) -> Result<T
     let worker_budget =
         resolve_worker_budget(ctx, run_work.path(), max_concurrent, explicit_build_jobs)?;
 
+    // One `cps` run checks every recipe. If it fails, each recipe is checked on
+    // its own, so that only the broken ones fail.
+    let recipes: Vec<PathBuf> = plan
+        .iter()
+        .filter(|planned| !planned.is_template)
+        .map(|planned| planned.recipe.clone())
+        .collect();
+    let stale_pins = cps::stale_pins(&[], &recipes).ok();
+
     let mut report = run_dag_schedule(
         &plan,
         max_concurrent,
         opts.keep_going,
-        |idx| check_recipe_ready(ctx, &publisher, &plan[idx].recipe, &plan[idx].dir),
+        |idx| {
+            let PlannedRecipe { recipe, dir, .. } = &plan[idx];
+            check_recipe_ready(ctx, &publisher, recipe, dir, stale_pins.as_deref())
+        },
         |idx, recipe_sha, slot| {
             build_and_publish_one(
                 ctx,
@@ -735,17 +747,26 @@ fn skip_dependents(
     }
 }
 
+/// Check a recipe's pins, and whether its current state is published already.
+/// `stale_pins` lists those of the whole plan, if they could be checked at once.
 fn check_recipe_ready(
     ctx: &TreeContext,
     publisher: &Publisher,
     recipe: &Path,
     dir_str: &str,
+    stale_pins: Option<&[String]>,
 ) -> Result<ReadyCheck<String>> {
     let slug = dir_str.replace('/', "-");
     let published_stamp = ctx.bundles_dir().join(format!("{slug}.published"));
     let recipe_stamp = ctx.bundles_dir().join(format!("{slug}.recipe"));
 
-    let stale = cps::stale_pins(&[], &[recipe.to_path_buf()])?.len();
+    let stale = match stale_pins {
+        Some(pins) => {
+            let prefix = format!("stale {} ", recipe.display());
+            pins.iter().filter(|pin| pin.starts_with(&prefix)).count()
+        }
+        None => cps::stale_pins(&[], &[recipe.to_path_buf()])?.len(),
+    };
     ensure!(
         stale == 0,
         "{dir_str} has {stale} stale pin(s); run canopa-tools update-pins"
@@ -891,10 +912,10 @@ fn build_and_publish_inner(
         };
         let scratch = ScratchGuard::new(ctx.scratch_dir.join(format!("build-{slug}")));
         run_cps_build(
+            ctx,
             scratch.path(),
             &tc_config,
             &effective_worker_cfg,
-            &ctx.source_cache_dir(),
             builder_key,
             &next,
             recipe,
@@ -1345,10 +1366,10 @@ fn compute_build_key(recipe: &Path, worker_cfg: &Path) -> Result<String> {
 
 #[allow(clippy::too_many_arguments)]
 fn run_cps_build(
+    ctx: &TreeContext,
     scratch: &Path,
     toolchain_config: &Path,
     worker_config: &Path,
-    source_cache: &Path,
     builder_key: &Path,
     output: &Path,
     recipe: &Path,
@@ -1372,7 +1393,7 @@ fn run_cps_build(
         .arg("--worker-config")
         .arg(worker_config)
         .arg("--source-cache")
-        .arg(source_cache)
+        .arg(ctx.source_cache_dir())
         .arg("--key")
         .arg(builder_key)
         .arg("--output")
@@ -1382,6 +1403,7 @@ fn run_cps_build(
     }
     cmd.arg(recipe)
         .env("TMPDIR", scratch)
+        .env("CPS_TOOLCHAIN_CACHE", ctx.toolchain_cache_dir())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
 

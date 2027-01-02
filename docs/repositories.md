@@ -62,6 +62,9 @@ To sign on another machine instead, see [Build on another machine](remote-builds
 
 `image` installs the published packages into a scratch image and verifies it.
 
+Builds keep toolchain trees in `.cache/toolchains`, which makes the next ones
+start faster. You can delete it when nothing is building.
+
 > **Warning:** Back up `.cache/keys` and the repository. Clients trust the key,
 > and nothing can recreate it.
 
